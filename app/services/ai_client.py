@@ -10,6 +10,7 @@ from app.schemas.contracts import (
     PredictionResponse,
     SessionMode,
 )
+from app.services.ai_access import cloudflare_access_headers
 
 
 class AIServiceClient:
@@ -20,7 +21,11 @@ class AIServiceClient:
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         try:
-            async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout) as client:
+            async with httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=self.timeout,
+                headers=cloudflare_access_headers(self.settings),
+            ) as client:
                 response = await client.request(method, path, **kwargs)
         except httpx.RequestError as exc:
             raise AppError("AI_SERVICE_UNAVAILABLE", "AI Service is unavailable.", 503) from exc

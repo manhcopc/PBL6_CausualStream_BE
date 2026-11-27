@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -14,6 +14,12 @@ class Settings(BaseSettings):
     ai_service_url: str = Field(default="http://127.0.0.1:8001", alias="AI_SERVICE_URL")
     ai_service_timeout_seconds: float = Field(default=10, alias="AI_SERVICE_TIMEOUT_SECONDS")
     ai_model_load_timeout_seconds: float = Field(default=180, alias="AI_MODEL_LOAD_TIMEOUT_SECONDS")
+    cloudflare_access_client_id: SecretStr | None = Field(
+        default=None, alias="CLOUDFLARE_ACCESS_CLIENT_ID"
+    )
+    cloudflare_access_client_secret: SecretStr | None = Field(
+        default=None, alias="CLOUDFLARE_ACCESS_CLIENT_SECRET"
+    )
     cors_allowed_origins: Annotated[list[str], NoDecode] = Field(
         default=["http://localhost:5173", "http://127.0.0.1:5173"],
         alias="CORS_ALLOWED_ORIGINS",
@@ -27,6 +33,17 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
+
+    @model_validator(mode="after")
+    def require_access_token_pair(self) -> "Settings":
+        has_id = bool(self.cloudflare_access_client_id and self.cloudflare_access_client_id.get_secret_value())
+        has_secret = bool(
+            self.cloudflare_access_client_secret
+            and self.cloudflare_access_client_secret.get_secret_value()
+        )
+        if has_id != has_secret:
+            raise ValueError("Cloudflare Access Client ID and Client Secret must be set together.")
+        return self
 
 
 @lru_cache
