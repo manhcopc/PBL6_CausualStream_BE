@@ -29,6 +29,8 @@ def demo_caption_id(session_id: str) -> str:
 
 
 def event_response(event: CaptionEventModel) -> CaptionEventResponse:
+    import json
+
     return CaptionEventResponse(
         event_id=event.id,
         session_id=event.session_id,
@@ -41,13 +43,18 @@ def event_response(event: CaptionEventModel) -> CaptionEventResponse:
         previous_event_id=event.previous_event_id,
         model_version=event.model_version,
         is_demo=event.is_demo,
+        segment_status=event.segment_status,
         start_ms=event.start_ms,
         end_ms=event.end_ms,
         model_id=event.model_id,
         inference_ms=event.inference_ms,
         processing_delay_ms=event.processing_delay_ms,
         is_mock=event.is_mock,
+        subject_track_id=event.subject_track_id,
+        subject_generation=event.subject_generation,
         created_at=event.created_at,
+        event_type=event.event_type,
+        event_payload=json.loads(event.event_payload) if event.event_payload else None,
     )
 
 

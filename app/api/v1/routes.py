@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -19,6 +21,7 @@ from app.schemas.contracts import (
     CaptionResponse,
     CompletionResponse,
     HealthResponse,
+    ModelCatalogResponse,
     ModelInfoResponse,
     PredictionListResponse,
     PredictionResponse,
@@ -29,12 +32,15 @@ from app.schemas.contracts import (
     SessionStatus,
     SystemStatusResponse,
 )
+from app.schemas.streaming import AnalysisEventMessage
 from app.services.ai_client import AIServiceClient
 from app.services.demo import DEMO_MODEL_VERSION, DEMO_SCENARIOS, event_response
 from app.services.demo import advance_demo as advance_local_demo
+from app.services.streaming import persist_analysis_event
 from app.services.validation import validate_session_request, validate_upload
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def get_ai_client(settings: Settings = Depends(get_settings)) -> AIServiceClient:
@@ -48,6 +54,8 @@ def session_to_response(session: SessionModel) -> SessionResponse:
         mode=session.mode,
         status=session.status,
         model_version=session.model_version,
+        model_id=session.model_id,
+        frame_interval_ms=session.frame_interval_ms,
         is_demo=session.mode == SessionMode.DEMO,
         created_at=session.created_at,
         started_at=session.started_at,
@@ -88,15 +96,31 @@ async def create_session(
             raise AppError("INVALID_SCENARIO", "Demo scenario is not available.", 422)
         return session_to_response(SessionRepository(db).create(payload, DEMO_MODEL_VERSION))
 
-    model_info = await ai.get_model_info()
-    validate_session_request(payload, SessionMode.LIVE in model_info.supported_modes)
+    if payload.model_id:
+        catalog = await ai.get_models()
+        selected = next((item for item in catalog.items if item.model_id == payload.model_id), None)
+        if selected is None:
+            raise AppError("UNKNOWN_MODEL", "Selected model is not in the catalog.", 422)
+        if not selected.available:
+            raise AppError("MODEL_NOT_INSTALLED", "Selected model files are missing.", 503)
+        validate_session_request(payload, selected.streaming_ready)
+        initial_version = payload.model_id
+    else:
+        model_info = await ai.get_model_info()
+        validate_session_request(payload, SessionMode.LIVE in model_info.supported_modes)
+        initial_version = model_info.model_version
     repo = SessionRepository(db)
-    session = repo.create(payload, model_info.model_version)
+    session = repo.create(payload, initial_version)
     try:
-        await ai.create_session(session.id, payload.mode, payload.scenario_id)
+        created = await ai.create_session(session.id, payload.mode, payload.scenario_id, payload.model_id)
     except AppError:
         repo.update_status(session, SessionStatus.FAILED)
         raise
+    session.model_version = created["model_version"]
+    session.model_id = created.get("model_id") or payload.model_id
+    session.frame_interval_ms = created.get("frame_interval_ms", 500)
+    db.add(session)
+    db.commit()
     return session_to_response(session)
 
 
@@ -215,9 +239,18 @@ async def delete_session(
     if session is None:
         raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
     if session.status != SessionStatus.COMPLETED:
-        if session.mode != SessionMode.DEMO:
-            await ai.delete_session(session_id)
         repo.update_status(session, SessionStatus.COMPLETED)
+        if session.mode != SessionMode.DEMO:
+            try:
+                result = await ai.delete_session(session_id)
+                for payload in result.get("analysis_events", []):
+                    event = AnalysisEventMessage.model_validate(payload)
+                    if event.stream_id != session.id or event.model_id != session.model_version:
+                        raise AppError("AI_EVENT_MISMATCH", "AI completion event does not match the session.", 502)
+                    persist_analysis_event(db, session, event)
+            except AppError as exc:
+                # The persisted session and caption history remain closed even if AI is offline.
+                logger.warning("AI cleanup failed for completed session %s: %s", session_id, exc.code)
     return CompletionResponse(session_id=session_id, message="Session completed.")
 
 
@@ -293,6 +326,11 @@ async def list_captions(session_id: str, db: Session = Depends(get_db)) -> Capti
 @router.get("/api/v1/models/current", response_model=ModelInfoResponse)
 async def current_model(ai: AIServiceClient = Depends(get_ai_client)) -> ModelInfoResponse:
     return await ai.get_model_info()
+
+
+@router.get("/api/v1/models", response_model=ModelCatalogResponse)
+async def available_models(ai: AIServiceClient = Depends(get_ai_client)) -> ModelCatalogResponse:
+    return await ai.get_models()
 
 
 @router.get("/api/v1/system/status", response_model=SystemStatusResponse)

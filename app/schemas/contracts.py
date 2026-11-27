@@ -34,6 +34,7 @@ class SessionCreateRequest(BaseModel):
     source: SessionSource
     mode: SessionMode
     scenario_id: str | None = None
+    model_id: str | None = None
 
 
 class SessionResponse(BaseModel):
@@ -42,6 +43,8 @@ class SessionResponse(BaseModel):
     mode: SessionMode
     status: SessionStatus
     model_version: str
+    model_id: str | None = None
+    frame_interval_ms: int = 500
     is_demo: bool
     created_at: datetime
     started_at: datetime | None = None
@@ -104,13 +107,35 @@ class CaptionEventResponse(BaseModel):
     previous_event_id: str | None = None
     model_version: str
     is_demo: bool
+    segment_status: str | None = None
     start_ms: int | None = None
     end_ms: int | None = None
     model_id: str | None = None
     inference_ms: float | None = None
     processing_delay_ms: float | None = None
     is_mock: bool = False
+    subject_track_id: str | None = None
+    subject_generation: int | None = None
     created_at: datetime | None = None
+    event_type: str | None = None
+    event_payload: dict[str, Any] | None = None
+
+
+class ModelCatalogItem(BaseModel):
+    model_id: str
+    name: str
+    available: bool
+    loaded: bool
+    streaming_ready: bool
+    sample_frames: int
+    frame_interval_ms: int
+    window_ms: int
+    inference_interval_ms: int
+    output_types: list[str]
+
+
+class ModelCatalogResponse(BaseModel):
+    items: list[ModelCatalogItem]
 
 
 class CaptionEventListResponse(BaseModel):

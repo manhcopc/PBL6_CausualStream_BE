@@ -21,6 +21,7 @@ class SessionRepository:
             status=SessionStatus.ACTIVE,
             scenario_id=payload.scenario_id,
             model_version=model_version,
+            model_id=payload.model_id,
             created_at=now,
             started_at=now,
             last_frame_index=None,

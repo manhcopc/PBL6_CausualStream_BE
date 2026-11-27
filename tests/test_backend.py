@@ -12,18 +12,173 @@ from sqlalchemy.orm import sessionmaker
 from alembic import command
 from app.api.v1.routes import get_ai_client
 from app.api.v1.streaming import get_ai_stream_client
+from app.core.config import Settings
 from app.database.session import Base, get_db
 from app.main import app
 from app.models.caption import CaptionEventModel
 from app.repositories.sessions import SessionRepository
 from app.schemas.contracts import (
+    ModelCatalogResponse,
     ModelInfoResponse,
     SessionCreateRequest,
     SessionMode,
     SessionSource,
+    SessionStatus,
 )
-from app.schemas.streaming import CaptionMessage
+from app.schemas.streaming import CaptionMessage, parse_stream_response
 from app.services.streaming import persist_caption_event
+
+
+def test_cors_origins_load_from_comma_separated_dotenv(tmp_path):
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173\n")
+    settings = Settings(_env_file=dotenv)
+    assert settings.cors_allowed_origins == ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+
+def test_observation_contract_keeps_caption_and_normalized_bbox():
+    payload = {
+        "type": "observation", "stream_id": "s", "frame_index": 3, "timestamp_ms": 1500,
+        "persons": [{"track_id": "P0", "generation": 0, "bbox": [0.1, 0.2, 0.8, 0.9], "bbox_timestamp_ms": 1500}],
+        "number_of_persons_detected": 1,
+        "caption": {"type": "caption", "stream_id": "s", "event_id": "e", "start_ms": 0, "end_ms": 1500, "caption": "A person walks.", "model_id": "full075", "is_mock": False},
+    }
+    parsed = parse_stream_response(json.dumps(payload))
+    assert parsed.type == "observation" and parsed.caption.caption == "A person walks."
+    payload["persons"][0]["bbox"] = [0.8, 0.2, 0.1, 0.9]
+    with pytest.raises(ValueError):
+        parse_stream_response(json.dumps(payload))
+
+
+@pytest.mark.asyncio
+async def test_selected_model_profile_is_saved_and_unavailable_model_is_rejected(test_db):
+    class SelectingAI:
+        async def get_models(self):
+            return ModelCatalogResponse.model_validate({"items": [
+                {"model_id": "pbl6:s2vt_scratch", "name": "S2VT", "available": True,
+                 "loaded": False, "streaming_ready": True, "sample_frames": 8,
+                 "frame_interval_ms": 250, "window_ms": 1750,
+                 "inference_interval_ms": 1500, "output_types": ["micro_step"]},
+                {"model_id": "full075", "name": "Full075", "available": False,
+                 "loaded": False, "streaming_ready": False, "sample_frames": 4,
+                 "frame_interval_ms": 500, "window_ms": 1500,
+                 "inference_interval_ms": 3000, "output_types": ["caption"]},
+            ]})
+
+        async def create_session(self, session_id, mode, scenario_id, model_id):
+            return {"session_id": session_id, "model_version": model_id,
+                    "model_id": model_id, "frame_interval_ms": 250}
+
+    app.dependency_overrides[get_ai_client] = lambda: SelectingAI()
+    async with await async_client() as ac:
+        catalog = await ac.get("/api/v1/models")
+        assert len(catalog.json()["items"]) == 2
+        missing = await ac.post("/api/v1/sessions", json={
+            "source": "VIDEO", "mode": "LIVE", "model_id": "full075",
+        })
+        assert missing.status_code == 503
+        created = await ac.post("/api/v1/sessions", json={
+            "source": "VIDEO", "mode": "LIVE", "model_id": "pbl6:s2vt_scratch",
+        })
+        assert created.status_code == 200, created.text
+        assert created.json()["frame_interval_ms"] == 250
+        saved = await ac.get(f"/api/v1/sessions/{created.json()['session_id']}")
+        assert saved.json()["model_id"] == "pbl6:s2vt_scratch"
+
+
+def test_analysis_event_relay_and_history(test_db):
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="pbl6:s2vt_scratch"), "pbl6:s2vt_scratch"
+        )
+        sid = session.id
+
+    class EventUpstream:
+        def __init__(self):
+            self.frame = None
+            self.stage = 0
+
+        async def send(self, payload):
+            self.frame = json.loads(payload)
+            self.stage = 0
+
+        async def recv(self):
+            self.stage += 1
+            if self.stage == 1:
+                return json.dumps({"type": "analysis_event", "stream_id": sid,
+                    "frame_index": self.frame["frame_index"],
+                    "timestamp_ms": self.frame["timestamp_ms"],
+                    "event_id": "chapter-1", "event_type": "chapter_summary",
+                    "model_id": "pbl6:s2vt_scratch", "start_ms": 0,
+                    "end_ms": self.frame["timestamp_ms"], "caption": "Một người đi bộ",
+                    "payload": {"title_vi": "Một người đi bộ", "num_steps": 3}})
+            return json.dumps({"type": "no_event", "stream_id": sid,
+                "frame_index": self.frame["frame_index"],
+                "timestamp_ms": self.frame["timestamp_ms"]})
+
+    class EventStream:
+        @asynccontextmanager
+        async def connect(self, _sid):
+            yield EventUpstream()
+
+    app.dependency_overrides[get_ai_stream_client] = lambda: EventStream()
+    with TestClient(app) as ac:
+        with ac.websocket_connect(f"/api/v1/streams/{sid}") as ws:
+            ws.send_json({"type": "frame", "stream_id": sid, "frame_index": 0,
+                          "timestamp_ms": 1750, "image_b64": "AA=="})
+            assert ws.receive_json()["event_type"] == "chapter_summary"
+            assert ws.receive_json()["type"] == "no_event"
+        history = ac.get(f"/api/v1/sessions/{sid}/caption-events").json()
+        assert history["total"] == 1
+        assert history["items"][0]["event_payload"]["num_steps"] == 3
+
+
+@pytest.mark.asyncio
+async def test_completion_persists_final_chapter_from_ai(test_db):
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="pbl6:online_lvc_chapter_scratch"),
+            "pbl6:online_lvc_chapter_scratch",
+        )
+        sid = session.id
+
+    class FinalAI:
+        async def delete_session(self, session_id):
+            return {"analysis_events": [{
+                "type": "analysis_event", "stream_id": session_id,
+                "frame_index": 8, "timestamp_ms": 2000,
+                "event_id": "final-chapter", "event_type": "chapter_summary",
+                "model_id": "pbl6:online_lvc_chapter_scratch", "start_ms": 0,
+                "end_ms": 2000, "caption": "Tóm tắt chương",
+                "payload": {"title_vi": "Tóm tắt chương"},
+            }]}
+
+    app.dependency_overrides[get_ai_client] = lambda: FinalAI()
+    async with await async_client() as ac:
+        assert (await ac.delete(f"/api/v1/sessions/{sid}")).status_code == 200
+        history = (await ac.get(f"/api/v1/sessions/{sid}/caption-events")).json()
+        assert history["total"] == 1
+        assert history["items"][0]["event_type"] == "chapter_summary"
+
+
+def test_caption_subject_round_trips_through_persistence(test_db):
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.CAMERA, mode=SessionMode.LIVE), "full075"
+        )
+        message = CaptionMessage(
+            stream_id=session.id, event_id="person-event", start_ms=0, end_ms=1500,
+            caption="A person walks.", model_id="full075", subject_track_id="P1",
+            subject_generation=0,
+        )
+        saved = persist_caption_event(db, session, 3, message)
+        assert saved.subject_track_id == "P1" and saved.subject_generation == 0
+        from app.services.demo import event_response
+
+        response = event_response(saved)
+        assert response.subject_track_id == "P1" and response.subject_generation == 0
 
 
 class FakeAIClient:
@@ -78,6 +233,29 @@ class FakeAIStreamClient:
     @asynccontextmanager
     async def connect(self, _stream_id: str):
         yield FakeUpstreamSocket()
+
+
+class FakePersonUpstreamSocket(FakeUpstreamSocket):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stage = 0
+
+    async def recv(self) -> str:
+        if self.stage == 0:
+            self.stage = 1
+            return json.dumps({
+                "type": "observation", "stream_id": self.frame["stream_id"],
+                "frame_index": self.frame["frame_index"], "timestamp_ms": self.frame["timestamp_ms"],
+                "persons": [{"track_id": "P0", "generation": 0, "bbox": [0.1, 0.2, 0.8, 0.9], "bbox_timestamp_ms": self.frame["timestamp_ms"]}],
+                "number_of_persons_detected": 1, "caption": None,
+            })
+        return await super().recv()
+
+
+class FakePersonStreamClient:
+    @asynccontextmanager
+    async def connect(self, _stream_id: str):
+        yield FakePersonUpstreamSocket()
 
 
 @pytest.fixture()
@@ -208,6 +386,37 @@ async def test_pause_resume_stop_and_session_isolation(fake_ai: FakeAIClient):
 
 
 @pytest.mark.asyncio
+async def test_live_history_survives_completion_when_ai_is_offline(test_db):
+    from app.core.errors import AppError
+
+    class OfflineAI:
+        async def delete_session(self, _session_id: str) -> None:
+            raise AppError("AI_SERVICE_UNAVAILABLE", "AI Service is unavailable.", 503)
+
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE), "full075"
+        )
+        session_id = session.id
+        persist_caption_event(db, session, 3, CaptionMessage(
+            stream_id=session_id, event_id="saved-live-event", start_ms=0, end_ms=1500,
+            caption="A person walks.", model_id="full075", subject_track_id="P0",
+            subject_generation=0,
+        ))
+
+    app.dependency_overrides[get_ai_client] = lambda: OfflineAI()
+    async with await async_client() as ac:
+        assert (await ac.delete(f"/api/v1/sessions/{session_id}")).status_code == 200
+        assert (await ac.delete(f"/api/v1/sessions/{session_id}")).status_code == 200
+        saved_session = (await ac.get(f"/api/v1/sessions/{session_id}")).json()
+        assert saved_session["status"] == SessionStatus.COMPLETED
+        assert saved_session["ended_at"] is not None
+        history = (await ac.get(f"/api/v1/sessions/{session_id}/caption-events")).json()
+        assert history["total"] == 1
+        assert history["items"][0]["subject_track_id"] == "P0"
+
+
+@pytest.mark.asyncio
 async def test_live_requires_real_model_and_demo_validates_scenario(test_db):
     ai = FakeAIClient()
     app.dependency_overrides[get_ai_client] = lambda: ai
@@ -269,6 +478,10 @@ def test_migration_preserves_existing_sessions(tmp_path, monkeypatch):
             "processing_delay_ms",
             "is_mock",
         }.issubset(event_columns)
+        assert {"event_type", "event_payload"}.issubset(event_columns)
+        assert {"model_id", "frame_interval_ms"}.issubset(
+            {column["name"] for column in inspect(engine).get_columns("sessions")}
+        )
         with engine.connect() as connection:
             old = connection.execute(
                 text(
@@ -351,5 +564,25 @@ def test_websocket_gateway_forwards_and_persists_caption(test_db):
             assert event.session_id == session_id
             assert event.start_ms == 400
             assert event.end_ms == 2300
+    finally:
+        app.dependency_overrides.pop(get_ai_stream_client, None)
+
+
+def test_websocket_gateway_forwards_person_before_caption(test_db):
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.CAMERA, mode=SessionMode.LIVE), "full075"
+        )
+        session_id = session.id
+    app.dependency_overrides[get_ai_stream_client] = lambda: FakePersonStreamClient()
+    try:
+        with TestClient(app) as client, client.websocket_connect(f"/api/v1/streams/{session_id}") as websocket:
+            websocket.send_json({"type": "frame", "stream_id": session_id, "frame_index": 0, "timestamp_ms": 2300, "image_b64": "mock-image"})
+            first = websocket.receive_json()
+            second = websocket.receive_json()
+            assert first["type"] == "observation" and first["number_of_persons_detected"] == 1
+            assert second["type"] == "caption"
+        with test_db() as db:
+            assert db.get(CaptionEventModel, "gateway-event-1") is not None
     finally:
         app.dependency_overrides.pop(get_ai_stream_client, None)

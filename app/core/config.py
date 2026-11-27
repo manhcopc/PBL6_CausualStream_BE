@@ -1,7 +1,8 @@
 from functools import lru_cache
+from typing import Annotated
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -12,7 +13,8 @@ class Settings(BaseSettings):
     database_url: str = Field(default="sqlite:///./causalstream.db", alias="DATABASE_URL")
     ai_service_url: str = Field(default="http://127.0.0.1:8001", alias="AI_SERVICE_URL")
     ai_service_timeout_seconds: float = Field(default=10, alias="AI_SERVICE_TIMEOUT_SECONDS")
-    cors_allowed_origins: list[str] = Field(
+    ai_model_load_timeout_seconds: float = Field(default=180, alias="AI_MODEL_LOAD_TIMEOUT_SECONDS")
+    cors_allowed_origins: Annotated[list[str], NoDecode] = Field(
         default=["http://localhost:5173", "http://127.0.0.1:5173"],
         alias="CORS_ALLOWED_ORIGINS",
     )

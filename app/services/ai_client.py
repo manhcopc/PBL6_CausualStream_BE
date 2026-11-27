@@ -4,7 +4,12 @@ import httpx
 
 from app.core.config import Settings
 from app.core.errors import AppError
-from app.schemas.contracts import ModelInfoResponse, PredictionResponse, SessionMode
+from app.schemas.contracts import (
+    ModelCatalogResponse,
+    ModelInfoResponse,
+    PredictionResponse,
+    SessionMode,
+)
 
 
 class AIServiceClient:
@@ -37,12 +42,13 @@ class AIServiceClient:
         return response.json()
 
     async def create_session(
-        self, session_id: str, mode: SessionMode, scenario_id: str | None
+        self, session_id: str, mode: SessionMode, scenario_id: str | None, model_id: str | None = None
     ) -> dict[str, Any]:
         return await self._request(
             "POST",
             "/internal/v1/sessions",
-            json={"session_id": session_id, "mode": mode.value, "scenario_id": scenario_id},
+            json={"session_id": session_id, "mode": mode.value, "scenario_id": scenario_id, "model_id": model_id},
+            timeout=self.settings.ai_model_load_timeout_seconds,
         )
 
     async def advance_demo(self, session_id: str) -> PredictionResponse:
@@ -78,6 +84,10 @@ class AIServiceClient:
     async def get_model_info(self) -> ModelInfoResponse:
         payload = await self._request("GET", "/internal/v1/models/current")
         return ModelInfoResponse.model_validate(payload)
+
+    async def get_models(self) -> ModelCatalogResponse:
+        payload = await self._request("GET", "/internal/v1/models")
+        return ModelCatalogResponse.model_validate(payload)
 
     async def health_check(self) -> bool:
         try:

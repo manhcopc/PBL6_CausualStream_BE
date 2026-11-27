@@ -8,14 +8,22 @@ from app.database.session import get_db
 from app.repositories.sessions import SessionRepository
 from app.schemas.contracts import SessionMode, SessionStatus
 from app.schemas.streaming import (
+    AnalysisEventMessage,
     CaptionMessage,
-    FrameMessage,
     NoEventMessage,
+    ObservationMessage,
+    SegmentBatchMessage,
     StreamErrorMessage,
     parse_stream_response,
+    stream_input_adapter,
 )
 from app.services.ai_stream import AIStreamClient, AIStreamUnavailable
-from app.services.streaming import persist_caption_event, record_processed_frame
+from app.services.streaming import (
+    persist_analysis_event,
+    persist_caption_event,
+    persist_segment_batch,
+    record_processed_frame,
+)
 
 router = APIRouter()
 
@@ -65,7 +73,7 @@ async def stream_frames(
         async with ai.connect(session_id) as upstream:
             while True:
                 payload = await websocket.receive_json()
-                frame = FrameMessage.model_validate(payload)
+                frame = stream_input_adapter.validate_python(payload)
                 if frame.stream_id != session_id:
                     await send_error(
                         websocket,
@@ -87,7 +95,21 @@ async def stream_frames(
                     return
 
                 await upstream.send(frame.model_dump_json())
-                response = parse_stream_response(await upstream.recv())
+                while True:
+                    response = parse_stream_response(await upstream.recv())
+                    if isinstance(response, (ObservationMessage, AnalysisEventMessage)):
+                        if (response.stream_id != session_id or response.frame_index != frame.frame_index
+                            or response.timestamp_ms != frame.timestamp_ms):
+                            await send_error(websocket, "AI_FRAME_MISMATCH", "AI event belongs to another frame.", 4502)
+                            return
+                        if isinstance(response, AnalysisEventMessage):
+                            if response.model_id != session.model_version:
+                                await send_error(websocket, "AI_MODEL_MISMATCH", "AI event uses another model.", 4502)
+                                return
+                            persist_analysis_event(db, session, response)
+                        await websocket.send_json(response.model_dump(mode="json"))
+                        continue
+                    break
                 if isinstance(response, StreamErrorMessage):
                     await websocket.send_json(response.model_dump(mode="json"))
                     await websocket.close(code=4503)
@@ -100,7 +122,12 @@ async def stream_frames(
                         4502,
                     )
                     return
-                if isinstance(response, CaptionMessage):
+                if isinstance(response, SegmentBatchMessage):
+                    if response.frame_index != frame.frame_index or response.timestamp_ms != frame.timestamp_ms:
+                        await send_error(websocket, "AI_FRAME_MISMATCH", "AI batch belongs to another frame.", 4502)
+                        return
+                    persist_segment_batch(db, session, response)
+                elif isinstance(response, CaptionMessage):
                     if response.end_ms > frame.timestamp_ms:
                         await send_error(
                             websocket,
@@ -110,7 +137,21 @@ async def stream_frames(
                         )
                         return
                     persist_caption_event(db, session, frame.frame_index, response)
+                elif isinstance(response, ObservationMessage):
+                    if response.frame_index != frame.frame_index or response.timestamp_ms != frame.timestamp_ms:
+                        await send_error(websocket, "AI_OBSERVATION_MISMATCH", "AI observation belongs to another frame.", 4502)
+                        return
+                    if response.caption is not None:
+                        if response.caption.stream_id != session_id or response.caption.end_ms > frame.timestamp_ms:
+                            await send_error(websocket, "CAUSALITY_VIOLATION", "AI caption does not match the current stream or frame.", 4502)
+                            return
+                        persist_caption_event(db, session, frame.frame_index, response.caption)
+                    else:
+                        record_processed_frame(db, session, frame.frame_index)
                 elif isinstance(response, NoEventMessage):
+                    if response.frame_index != frame.frame_index or response.timestamp_ms != frame.timestamp_ms:
+                        await send_error(websocket, "AI_FRAME_MISMATCH", "AI result belongs to another frame.", 4502)
+                        return
                     record_processed_frame(db, session, frame.frame_index)
                 await websocket.send_json(response.model_dump(mode="json"))
     except WebSocketDisconnect:
@@ -121,7 +162,7 @@ async def stream_frames(
             "INVALID_MESSAGE",
             "Streaming message does not match contract v1.",
             4400,
-            {"errors": exc.errors(include_url=False)},
+            {"errors": exc.errors(include_url=False, include_context=False, include_input=False)},
         )
     except (AIStreamUnavailable, ConnectionClosed):
         await send_error(
