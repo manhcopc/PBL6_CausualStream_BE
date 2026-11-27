@@ -25,8 +25,8 @@ from app.schemas.contracts import (
     SessionSource,
     SessionStatus,
 )
-from app.schemas.streaming import CaptionMessage, parse_stream_response
-from app.services.streaming import persist_caption_event
+from app.schemas.streaming import AnalysisEventMessage, CaptionMessage, parse_stream_response
+from app.services.streaming import persist_analysis_event, persist_caption_event
 
 
 def test_cors_origins_load_from_comma_separated_dotenv(tmp_path):
@@ -132,6 +132,55 @@ def test_analysis_event_relay_and_history(test_db):
         history = ac.get(f"/api/v1/sessions/{sid}/caption-events").json()
         assert history["total"] == 1
         assert history["items"][0]["event_payload"]["num_steps"] == 3
+
+
+def test_model_session_filter_and_pbl6_latency_are_persisted(test_db):
+    with test_db() as db:
+        first = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="pbl6:s2vt_scratch"), "pbl6:s2vt_scratch"
+        )
+        SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="full075"), "full075"
+        )
+        second = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.CAMERA, mode=SessionMode.LIVE,
+                                 model_id="pbl6:s2vt_scratch"), "pbl6:s2vt_scratch"
+        )
+        legacy = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE),
+            "pbl6:s2vt_scratch",
+        )
+        persist_analysis_event(db, first, AnalysisEventMessage(
+            stream_id=first.id, frame_index=4, timestamp_ms=1750,
+            event_id="micro-step-1", event_type="micro_step",
+            model_id="pbl6:s2vt_scratch", start_ms=0, end_ms=1750,
+            caption="Một người đi bộ", payload={
+                "latency_ms": 26.4, "model_latency_ms": 11.8, "confidence": 0.8,
+            },
+        ))
+        ids = {first.id, second.id, legacy.id}
+
+    with TestClient(app) as ac:
+        page = ac.get("/api/v1/sessions", params={"model_id": "pbl6:s2vt_scratch", "limit": 1})
+        assert page.status_code == 200
+        assert page.json()["total"] == 3
+        assert page.json()["items"][0]["session_id"] in ids
+        page_two = ac.get("/api/v1/sessions", params={
+            "model_id": "pbl6:s2vt_scratch", "limit": 1, "offset": 1,
+        })
+        assert page_two.json()["total"] == 3
+        page_three = ac.get("/api/v1/sessions", params={
+            "model_id": "pbl6:s2vt_scratch", "limit": 1, "offset": 2,
+        })
+        assert {page.json()["items"][0]["session_id"],
+                page_two.json()["items"][0]["session_id"],
+                page_three.json()["items"][0]["session_id"]} == ids
+        event = ac.get(f"/api/v1/sessions/{first.id}/caption-events").json()["items"][0]
+        assert event["event_type"] == "micro_step"
+        assert event["inference_ms"] == 11.8
+        assert event["processing_delay_ms"] == 26.4
 
 
 @pytest.mark.asyncio

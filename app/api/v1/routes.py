@@ -128,11 +128,12 @@ async def create_session(
 async def list_sessions(
     status: SessionStatus | None = None,
     mode: SessionMode | None = None,
+    model_id: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> SessionListResponse:
-    items, total = SessionRepository(db).list(status, mode, limit, offset)
+    items, total = SessionRepository(db).list(status, mode, limit, offset, model_id)
     return SessionListResponse(
         items=[session_to_response(item) for item in items], total=total, limit=limit, offset=offset
     )

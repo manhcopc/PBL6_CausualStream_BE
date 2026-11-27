@@ -1,4 +1,5 @@
 import json
+import math
 from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
@@ -15,6 +16,14 @@ def persist_analysis_event(db: Session, session: SessionModel, message: Analysis
             raise ValueError("Analysis event belongs to another session.")
         return
     now = datetime.now(UTC)
+    def valid_latency(value: object) -> float | None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value) if math.isfinite(value) and value >= 0 else None
+        return None
+
+    is_step = message.event_type == "micro_step"
+    inference_ms = valid_latency(message.payload.get("model_latency_ms")) if is_step else None
+    step_ms = valid_latency(message.payload.get("latency_ms")) if is_step else None
     caption = CaptionModel(
         id=message.event_id, session_id=session.id, current_text=message.caption,
         version=1, status="VISIBLE" if message.caption else "PENDING",
@@ -28,7 +37,8 @@ def persist_analysis_event(db: Session, session: SessionModel, message: Analysis
         decision="EMIT" if message.caption else "WAIT", text=message.caption,
         caption_version=1, previous_event_id=None, model_version=message.model_id,
         is_demo=False, start_ms=message.start_ms, end_ms=message.end_ms,
-        model_id=message.model_id, is_mock=False, event_type=message.event_type,
+        model_id=message.model_id, inference_ms=inference_ms, processing_delay_ms=step_ms,
+        is_mock=False, event_type=message.event_type,
         event_payload=json.dumps(message.payload, ensure_ascii=False), created_at=now,
     )
     db.add(event)

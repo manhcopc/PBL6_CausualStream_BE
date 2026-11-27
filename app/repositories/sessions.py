@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.session import SessionModel
@@ -40,6 +40,7 @@ class SessionRepository:
         mode: SessionMode | None,
         limit: int,
         offset: int,
+        model_id: str | None = None,
     ) -> tuple[list[SessionModel], int]:
         statement = select(SessionModel)
         count_statement = select(func.count()).select_from(SessionModel)
@@ -49,7 +50,16 @@ class SessionRepository:
         if mode is not None:
             statement = statement.where(SessionModel.mode == mode)
             count_statement = count_statement.where(SessionModel.mode == mode)
-        statement = statement.order_by(SessionModel.created_at.desc()).limit(limit).offset(offset)
+        if model_id is not None:
+            matching_model = or_(
+                SessionModel.model_id == model_id,
+                and_(SessionModel.model_id.is_(None), SessionModel.model_version == model_id),
+            )
+            statement = statement.where(matching_model)
+            count_statement = count_statement.where(matching_model)
+        statement = statement.order_by(
+            SessionModel.created_at.desc(), SessionModel.id.desc()
+        ).limit(limit).offset(offset)
         return list(self.db.scalars(statement)), int(self.db.scalar(count_statement) or 0)
 
     def update_status(self, session: SessionModel, status: SessionStatus) -> SessionModel:
