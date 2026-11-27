@@ -1,3 +1,4 @@
+import logging
 from typing import Any
 
 import httpx
@@ -11,6 +12,8 @@ from app.schemas.contracts import (
     SessionMode,
 )
 from app.services.ai_access import cloudflare_access_headers
+
+logger = logging.getLogger(__name__)
 
 
 class AIServiceClient:
@@ -28,6 +31,17 @@ class AIServiceClient:
             ) as client:
                 response = await client.request(method, path, **kwargs)
         except httpx.RequestError as exc:
+            root_cause: BaseException = exc
+            while root_cause.__cause__ is not None:
+                root_cause = root_cause.__cause__
+            logger.warning(
+                "AI transport failure: method=%s path=%s error=%s root_cause=%s root_errno=%s",
+                method,
+                path,
+                type(exc).__name__,
+                type(root_cause).__name__,
+                getattr(root_cause, "errno", None),
+            )
             raise AppError("AI_SERVICE_UNAVAILABLE", "AI Service is unavailable.", 503) from exc
 
         if response.status_code >= 400:

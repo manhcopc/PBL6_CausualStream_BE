@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 
 import httpx
@@ -12,6 +13,35 @@ from app.services.ai_stream import AIStreamClient
 def test_cloudflare_access_requires_both_credentials():
     with pytest.raises(ValidationError, match="must be set together"):
         Settings(_env_file=None, CLOUDFLARE_ACCESS_CLIENT_ID="client-id")
+
+
+@pytest.mark.asyncio
+async def test_ai_transport_error_logs_cause_without_service_token(monkeypatch, caplog):
+    settings = Settings(
+        _env_file=None,
+        AI_SERVICE_URL="https://ai.example.com",
+        CLOUDFLARE_ACCESS_CLIENT_ID="private-client-id",
+        CLOUDFLARE_ACCESS_CLIENT_SECRET="private-client-secret",
+    )
+
+    def fail(request: httpx.Request) -> httpx.Response:
+        try:
+            raise OSError(8, "DNS lookup failed")
+        except OSError as cause:
+            raise httpx.ConnectError("connection failed", request=request) from cause
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(fail), **kwargs),
+    )
+    with caplog.at_level(logging.WARNING):
+        assert await AIServiceClient(settings).health_check() is False
+
+    assert "error=ConnectError root_cause=OSError root_errno=8" in caplog.text
+    assert "private-client-id" not in caplog.text
+    assert "private-client-secret" not in caplog.text
 
 
 @pytest.mark.asyncio
