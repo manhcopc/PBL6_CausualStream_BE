@@ -22,6 +22,8 @@ Set `AI_SERVICE_URL`, `DATABASE_URL` and `CORS_ALLOWED_ORIGINS` in `.env` for th
 
 `GET /api/v1/models` forwards the six-model catalog from AI Service and attaches the dated, one-off CPU/MPS latency measurements documented in [`docs/model_latency_benchmark_2026-11-26.md`](docs/model_latency_benchmark_2026-11-26.md). These benchmark values are separate from LIVE session metrics and are not accuracy scores. A LIVE `POST /api/v1/sessions` includes `model_id`; Backend saves the chosen model and frame interval. `MODEL_BUSY` (409) means another model has active LIVE sessions. PBL6 events (`micro_step`, `scene_popup`, `chapter_summary`) are forwarded over the WebSocket and saved in the caption event ledger with `event_type` and `event_payload`. Session deletion persists any final chapter returned by AI Service. Run `alembic upgrade head` on existing databases before starting the updated service.
 
+Session routes require a Supabase Auth bearer token by default and only expose sessions owned by that user. Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` on Render, then run `alembic upgrade head` before serving traffic. Browser WebSockets send the same access token through the `causalstream` subprotocol. `AUTH_MODE=disabled` is for isolated local development only. AI session state is reconciled with the database every minute; final AI events that could not be retrieved immediately remain pending and are retried. The catalog also forwards evaluation snapshots found in the PBL6 model manifest; missing evaluations remain empty.
+
 Windows PowerShell setup from this Backend repository:
 
 ```powershell

@@ -1,7 +1,9 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from alembic.config import Config
 from fastapi.testclient import TestClient
@@ -13,6 +15,7 @@ from alembic import command
 from app.api.v1.routes import get_ai_client
 from app.api.v1.streaming import get_ai_stream_client
 from app.core.config import Settings
+from app.core.errors import AppError
 from app.database.session import Base, get_db
 from app.main import app
 from app.models.caption import CaptionEventModel
@@ -26,6 +29,8 @@ from app.schemas.contracts import (
     SessionStatus,
 )
 from app.schemas.streaming import AnalysisEventMessage, CaptionMessage, parse_stream_response
+from app.services.auth import current_user, verify_access_token
+from app.services.session_reconciliation import reconcile_sessions
 from app.services.streaming import persist_analysis_event, persist_caption_event
 
 
@@ -34,6 +39,117 @@ def test_cors_origins_load_from_comma_separated_dotenv(tmp_path):
     dotenv.write_text("CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173\n")
     settings = Settings(_env_file=dotenv)
     assert settings.cors_allowed_origins == ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+
+@pytest.mark.asyncio
+async def test_supabase_auth_requires_token():
+    settings = Settings(
+        AUTH_MODE="supabase", SUPABASE_URL="https://example.supabase.co",
+        SUPABASE_PUBLISHABLE_KEY="public-test-key", _env_file=None,
+    )
+    with pytest.raises(AppError) as error:
+        await verify_access_token(None, settings)
+    assert error.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_supabase_auth_uses_verified_user_response(monkeypatch):
+    import app.services.auth as auth_module
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/auth/v1/user"
+        assert request.headers["Authorization"] == "Bearer user-token"
+        assert request.headers["apikey"] == "public-test-key"
+        return httpx.Response(200, json={"id": "verified-user"})
+
+    transport = httpx.MockTransport(handler)
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(auth_module.httpx, "AsyncClient", lambda **kwargs: original_client(transport=transport, **kwargs))
+    settings = Settings(AUTH_MODE="supabase", SUPABASE_URL="https://example.supabase.co",
+                        SUPABASE_PUBLISHABLE_KEY="public-test-key", _env_file=None)
+    assert await verify_access_token("user-token", settings) == "verified-user"
+
+
+@pytest.mark.asyncio
+async def test_supabase_auth_outage_is_not_reported_as_invalid_login(monkeypatch):
+    import app.services.auth as auth_module
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(503))
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(auth_module.httpx, "AsyncClient", lambda **kwargs: original_client(transport=transport, **kwargs))
+    settings = Settings(AUTH_MODE="supabase", SUPABASE_URL="https://example.supabase.co",
+                        SUPABASE_PUBLISHABLE_KEY="public-test-key", _env_file=None)
+    with pytest.raises(AppError) as error:
+        await verify_access_token("user-token", settings)
+    assert error.value.code == "AUTH_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_user_only_sees_and_changes_owned_sessions(test_db):
+    app.dependency_overrides[current_user] = lambda: "user-a"
+    async with await async_client() as ac:
+        first = await ac.post("/api/v1/sessions", json={
+            "source": "DEMO", "mode": "DEMO", "scenario_id": "cup_interaction",
+        })
+        assert first.status_code == 200
+        first_id = first.json()["session_id"]
+        app.dependency_overrides[current_user] = lambda: "user-b"
+        second = await ac.post("/api/v1/sessions", json={
+            "source": "DEMO", "mode": "DEMO", "scenario_id": "cup_interaction",
+        })
+        assert second.status_code == 200
+        listed = (await ac.get("/api/v1/sessions")).json()
+        assert listed["total"] == 1
+        assert listed["items"][0]["session_id"] == second.json()["session_id"]
+        assert (await ac.get(f"/api/v1/sessions/{first_id}")).status_code == 404
+        assert (await ac.get(f"/api/v1/sessions/{first_id}/caption-events")).status_code == 404
+        assert (await ac.delete(f"/api/v1/sessions/{first_id}")).status_code == 404
+
+
+def test_websocket_rejects_another_users_session(test_db, monkeypatch):
+    import app.api.v1.streaming as streaming_routes
+
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="full075"), "full075", "owner-a",
+        )
+        session_id = session.id
+
+    async def other_user(_websocket, _settings):
+        return "owner-b"
+
+    monkeypatch.setattr(streaming_routes, "websocket_user", other_user)
+    with TestClient(app) as ac, ac.websocket_connect(f"/api/v1/streams/{session_id}") as ws:
+        assert ws.receive_json()["code"] == "SESSION_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_closes_only_missing_old_live_sessions(test_db, monkeypatch):
+    import app.services.session_reconciliation as reconciliation
+
+    monkeypatch.setattr(reconciliation, "SessionLocal", test_db)
+    with test_db() as db:
+        old = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="full075"), "full075",
+        )
+        recent = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="full075"), "full075",
+        )
+        old.created_at = datetime.now(UTC) - timedelta(hours=1)
+        db.commit()
+        old_id, recent_id = old.id, recent.id
+
+    class EmptyAI:
+        async def active_session_ids(self):
+            return set()
+
+    assert await reconcile_sessions(Settings(_env_file=None), EmptyAI()) == 1
+    with test_db() as db:
+        assert SessionRepository(db).get(old_id).status == SessionStatus.FAILED
+        assert SessionRepository(db).get(recent_id).status == SessionStatus.ACTIVE
 
 
 def test_observation_contract_keeps_caption_and_normalized_bbox():
@@ -58,7 +174,9 @@ async def test_selected_model_profile_is_saved_and_unavailable_model_is_rejected
                 {"model_id": "pbl6:s2vt_scratch", "name": "S2VT", "available": True,
                  "loaded": False, "streaming_ready": True, "sample_frames": 8,
                  "frame_interval_ms": 250, "window_ms": 1750,
-                 "inference_interval_ms": 1500, "output_types": ["micro_step"]},
+                 "inference_interval_ms": 1500, "output_types": ["micro_step"],
+                 "training_evaluation": [{"dataset": "Validation ghi trong manifest", "epoch": 59,
+                                          "metrics": {"LS": 0.25}, "source": "MANIFEST.json"}]},
                 {"model_id": "full075", "name": "Full075", "available": False,
                  "loaded": False, "streaming_ready": False, "sample_frames": 4,
                  "frame_interval_ms": 500, "window_ms": 1500,
@@ -78,6 +196,7 @@ async def test_selected_model_profile_is_saved_and_unavailable_model_is_rejected
         assert benchmarks["full075"]["cpu_median_ms"] == 4082
         assert benchmarks["pbl6:s2vt_scratch"]["mps_median_ms"] == 28.58
         assert benchmarks["pbl6:s2vt_scratch"]["mps_experimental"] is True
+        assert catalog.json()["items"][0]["training_evaluation"][0]["metrics"]["LS"] == 0.25
         missing = await ac.post("/api/v1/sessions", json={
             "source": "VIDEO", "mode": "LIVE", "model_id": "full075",
         })
@@ -215,6 +334,43 @@ async def test_completion_persists_final_chapter_from_ai(test_db):
         history = (await ac.get(f"/api/v1/sessions/{sid}/caption-events")).json()
         assert history["total"] == 1
         assert history["items"][0]["event_type"] == "chapter_summary"
+
+
+@pytest.mark.asyncio
+async def test_completion_retries_after_ai_outage(test_db):
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="pbl6:online_lvc_chapter_scratch"),
+            "pbl6:online_lvc_chapter_scratch",
+        )
+        sid = session.id
+
+    class RecoveringAI:
+        attempts = 0
+
+        async def delete_session(self, session_id):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise AppError("AI_SERVICE_UNAVAILABLE", "AI offline.", 503)
+            return {"analysis_events": [{
+                "type": "analysis_event", "stream_id": session_id,
+                "frame_index": 8, "timestamp_ms": 2000,
+                "event_id": "recovered-chapter", "event_type": "chapter_summary",
+                "model_id": "pbl6:online_lvc_chapter_scratch", "start_ms": 0,
+                "end_ms": 2000, "caption": "Chương cuối",
+                "payload": {"title_vi": "Chương cuối"},
+            }]}
+
+    ai = RecoveringAI()
+    app.dependency_overrides[get_ai_client] = lambda: ai
+    async with await async_client() as ac:
+        first = (await ac.delete(f"/api/v1/sessions/{sid}")).json()
+        assert first["finalization_pending"] is True
+        assert (await ac.get(f"/api/v1/sessions/{sid}")).json()["finalization_pending"] is True
+        second = (await ac.delete(f"/api/v1/sessions/{sid}")).json()
+        assert second["finalization_pending"] is False
+        assert (await ac.get(f"/api/v1/sessions/{sid}/caption-events")).json()["total"] == 1
 
 
 def test_caption_subject_round_trips_through_persistence(test_db):
@@ -461,7 +617,7 @@ async def test_live_history_survives_completion_when_ai_is_offline(test_db):
     app.dependency_overrides[get_ai_client] = lambda: OfflineAI()
     async with await async_client() as ac:
         assert (await ac.delete(f"/api/v1/sessions/{session_id}")).status_code == 200
-        assert (await ac.delete(f"/api/v1/sessions/{session_id}")).status_code == 200
+        assert (await ac.delete(f"/api/v1/sessions/{session_id}")).json()["finalization_pending"] is True
         saved_session = (await ac.get(f"/api/v1/sessions/{session_id}")).json()
         assert saved_session["status"] == SessionStatus.COMPLETED
         assert saved_session["ended_at"] is not None
@@ -533,7 +689,7 @@ def test_migration_preserves_existing_sessions(tmp_path, monkeypatch):
             "is_mock",
         }.issubset(event_columns)
         assert {"event_type", "event_payload"}.issubset(event_columns)
-        assert {"model_id", "frame_interval_ms"}.issubset(
+        assert {"model_id", "frame_interval_ms", "owner_id", "finalization_pending"}.issubset(
             {column["name"] for column in inspect(engine).get_columns("sessions")}
         )
         with engine.connect() as connection:
@@ -543,6 +699,9 @@ def test_migration_preserves_existing_sessions(tmp_path, monkeypatch):
                 )
             ).one()
             assert tuple(old) == ("old-session", 0, -1)
+            assert tuple(connection.execute(text(
+                "SELECT owner_id, finalization_pending FROM sessions WHERE id = 'old-session'"
+            )).one()) == (None, 0)
             open_demo = connection.execute(
                 text("SELECT status, ended_at FROM sessions WHERE id = 'open-demo'")
             ).one()

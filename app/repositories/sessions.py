@@ -12,10 +12,11 @@ class SessionRepository:
     def __init__(self, db: Session) -> None:
         self.db = db
 
-    def create(self, payload: SessionCreateRequest, model_version: str) -> SessionModel:
+    def create(self, payload: SessionCreateRequest, model_version: str, owner_id: str | None = None) -> SessionModel:
         now = datetime.now(UTC)
         session = SessionModel(
             id=str(uuid4()),
+            owner_id=owner_id,
             source=payload.source,
             mode=payload.mode,
             status=SessionStatus.ACTIVE,
@@ -41,9 +42,13 @@ class SessionRepository:
         limit: int,
         offset: int,
         model_id: str | None = None,
+        owner_id: str | None = None,
     ) -> tuple[list[SessionModel], int]:
         statement = select(SessionModel)
         count_statement = select(func.count()).select_from(SessionModel)
+        if owner_id is not None:
+            statement = statement.where(SessionModel.owner_id == owner_id)
+            count_statement = count_statement.where(SessionModel.owner_id == owner_id)
         if status is not None:
             statement = statement.where(SessionModel.status == status)
             count_statement = count_statement.where(SessionModel.status == status)

@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from websockets.exceptions import ConnectionClosed
 
 from app.core.config import Settings, get_settings
+from app.core.errors import AppError
 from app.database.session import get_db
 from app.repositories.sessions import SessionRepository
 from app.schemas.contracts import SessionMode, SessionStatus
@@ -18,6 +19,7 @@ from app.schemas.streaming import (
     stream_input_adapter,
 )
 from app.services.ai_stream import AIStreamClient, AIStreamUnavailable
+from app.services.auth import websocket_user
 from app.services.streaming import (
     persist_analysis_event,
     persist_caption_event,
@@ -51,10 +53,16 @@ async def stream_frames(
     session_id: str,
     db: Session = Depends(get_db),
     ai: AIStreamClient = Depends(get_ai_stream_client),
+    settings: Settings = Depends(get_settings),
 ) -> None:
-    await websocket.accept()
+    try:
+        user_id = await websocket_user(websocket, settings)
+    except AppError:
+        await websocket.close(code=4401)
+        return
+    await websocket.accept(subprotocol="causalstream" if settings.auth_mode == "supabase" else None)
     session = SessionRepository(db).get(session_id)
-    if session is None:
+    if session is None or (user_id is not None and session.owner_id != user_id):
         await send_error(websocket, "SESSION_NOT_FOUND", "Session was not found.", 4404)
         return
     if session.mode != SessionMode.LIVE:

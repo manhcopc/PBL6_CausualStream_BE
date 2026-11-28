@@ -51,6 +51,7 @@ class SessionResponse(BaseModel):
     ended_at: datetime | None = None
     last_frame_index: int | None = None
     demo_cursor: int = 0
+    finalization_pending: bool = False
 
 
 class SessionListResponse(BaseModel):
@@ -144,6 +145,7 @@ class ModelCatalogItem(BaseModel):
     inference_interval_ms: int
     output_types: list[str]
     latency_benchmark: ModelLatencyBenchmark | None = None
+    training_evaluation: list[dict] = Field(default_factory=list)
 
 
 class ModelCatalogResponse(BaseModel):
@@ -175,6 +177,7 @@ class CompletionResponse(BaseModel):
     completed: bool = True
     session_id: str
     message: str
+    finalization_pending: bool = False
 
 
 class ModelInfoResponse(BaseModel):

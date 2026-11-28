@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, Enum, Integer, String
+from sqlalchemy import Boolean, DateTime, Enum, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.session import Base
@@ -17,6 +17,7 @@ class SessionModel(Base):
     __tablename__ = "sessions"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    owner_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     source: Mapped[SessionSource] = mapped_column(Enum(SessionSource), nullable=False)
     mode: Mapped[SessionMode] = mapped_column(Enum(SessionMode), nullable=False, index=True)
     status: Mapped[SessionStatus] = mapped_column(Enum(SessionStatus), nullable=False, index=True)
@@ -32,6 +33,7 @@ class SessionModel(Base):
     last_frame_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     demo_cursor: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_event_index: Mapped[int] = mapped_column(Integer, nullable=False, default=-1)
+    finalization_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     predictions: Mapped[list[PredictionModel]] = relationship(
         back_populates="session",

@@ -32,12 +32,12 @@ from app.schemas.contracts import (
     SessionStatus,
     SystemStatusResponse,
 )
-from app.schemas.streaming import AnalysisEventMessage
 from app.services.ai_client import AIServiceClient
+from app.services.auth import current_user
 from app.services.demo import DEMO_MODEL_VERSION, DEMO_SCENARIOS, event_response
 from app.services.demo import advance_demo as advance_local_demo
+from app.services.finalization import finalize_live_session
 from app.services.model_benchmarks import MODEL_LATENCY_BENCHMARKS
-from app.services.streaming import persist_analysis_event
 from app.services.validation import validate_session_request, validate_upload
 
 router = APIRouter()
@@ -46,6 +46,13 @@ logger = logging.getLogger(__name__)
 
 def get_ai_client(settings: Settings = Depends(get_settings)) -> AIServiceClient:
     return AIServiceClient(settings)
+
+
+def owned_session(db: Session, session_id: str, user_id: str | None) -> SessionModel:
+    session = SessionRepository(db).get(session_id)
+    if session is None or (user_id is not None and session.owner_id != user_id):
+        raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
+    return session
 
 
 def session_to_response(session: SessionModel) -> SessionResponse:
@@ -63,6 +70,7 @@ def session_to_response(session: SessionModel) -> SessionResponse:
         ended_at=session.ended_at,
         last_frame_index=session.last_frame_index,
         demo_cursor=session.demo_cursor,
+        finalization_pending=session.finalization_pending,
     )
 
 
@@ -90,12 +98,13 @@ async def create_session(
     payload: SessionCreateRequest,
     db: Session = Depends(get_db),
     ai: AIServiceClient = Depends(get_ai_client),
+    user_id: str | None = Depends(current_user),
 ) -> SessionResponse:
     if payload.mode == SessionMode.DEMO:
         validate_session_request(payload, False)
         if payload.scenario_id not in DEMO_SCENARIOS:
             raise AppError("INVALID_SCENARIO", "Demo scenario is not available.", 422)
-        return session_to_response(SessionRepository(db).create(payload, DEMO_MODEL_VERSION))
+        return session_to_response(SessionRepository(db).create(payload, DEMO_MODEL_VERSION, user_id))
 
     if payload.model_id:
         catalog = await ai.get_models()
@@ -111,7 +120,7 @@ async def create_session(
         validate_session_request(payload, SessionMode.LIVE in model_info.supported_modes)
         initial_version = model_info.model_version
     repo = SessionRepository(db)
-    session = repo.create(payload, initial_version)
+    session = repo.create(payload, initial_version, user_id)
     try:
         created = await ai.create_session(session.id, payload.mode, payload.scenario_id, payload.model_id)
     except AppError:
@@ -133,18 +142,17 @@ async def list_sessions(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
+    user_id: str | None = Depends(current_user),
 ) -> SessionListResponse:
-    items, total = SessionRepository(db).list(status, mode, limit, offset, model_id)
+    items, total = SessionRepository(db).list(status, mode, limit, offset, model_id, user_id)
     return SessionListResponse(
         items=[session_to_response(item) for item in items], total=total, limit=limit, offset=offset
     )
 
 
 @router.get("/api/v1/sessions/{session_id}", response_model=SessionResponse)
-async def get_session(session_id: str, db: Session = Depends(get_db)) -> SessionResponse:
-    session = SessionRepository(db).get(session_id)
-    if session is None:
-        raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
+async def get_session(session_id: str, db: Session = Depends(get_db), user_id: str | None = Depends(current_user)) -> SessionResponse:
+    session = owned_session(db, session_id, user_id)
     return session_to_response(session)
 
 
@@ -153,11 +161,9 @@ async def advance_demo(
     session_id: str,
     payload: AdvanceDemoRequest,
     db: Session = Depends(get_db),
+    user_id: str | None = Depends(current_user),
 ) -> CaptionEventResponse:
-    session_repo = SessionRepository(db)
-    session = session_repo.get(session_id)
-    if session is None:
-        raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
+    session = owned_session(db, session_id, user_id)
     return advance_local_demo(db, session, payload.expected_cursor)
 
 
@@ -170,11 +176,10 @@ async def infer_frame(
     db: Session = Depends(get_db),
     ai: AIServiceClient = Depends(get_ai_client),
     settings: Settings = Depends(get_settings),
+    user_id: str | None = Depends(current_user),
 ) -> PredictionResponse:
     session_repo = SessionRepository(db)
-    session = session_repo.get(session_id)
-    if session is None:
-        raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
+    session = owned_session(db, session_id, user_id)
     if session.status != SessionStatus.ACTIVE:
         raise AppError("SESSION_NOT_ACTIVE", "Session is not active.", 409)
     if session.mode != SessionMode.LIVE:
@@ -201,11 +206,10 @@ async def pause_session(
     session_id: str,
     db: Session = Depends(get_db),
     ai: AIServiceClient = Depends(get_ai_client),
+    user_id: str | None = Depends(current_user),
 ) -> SessionResponse:
     repo = SessionRepository(db)
-    session = repo.get(session_id)
-    if session is None:
-        raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
+    session = owned_session(db, session_id, user_id)
     if session.status != SessionStatus.ACTIVE:
         raise AppError("INVALID_STATE_TRANSITION", "Only ACTIVE sessions can be paused.", 409)
     if session.mode != SessionMode.DEMO:
@@ -218,11 +222,10 @@ async def resume_session(
     session_id: str,
     db: Session = Depends(get_db),
     ai: AIServiceClient = Depends(get_ai_client),
+    user_id: str | None = Depends(current_user),
 ) -> SessionResponse:
     repo = SessionRepository(db)
-    session = repo.get(session_id)
-    if session is None:
-        raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
+    session = owned_session(db, session_id, user_id)
     if session.status != SessionStatus.PAUSED:
         raise AppError("INVALID_STATE_TRANSITION", "Only PAUSED sessions can be resumed.", 409)
     if session.mode != SessionMode.DEMO:
@@ -235,24 +238,29 @@ async def delete_session(
     session_id: str,
     db: Session = Depends(get_db),
     ai: AIServiceClient = Depends(get_ai_client),
+    user_id: str | None = Depends(current_user),
 ) -> CompletionResponse:
     repo = SessionRepository(db)
-    session = repo.get(session_id)
-    if session is None:
-        raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
-    if session.status != SessionStatus.COMPLETED:
+    session = owned_session(db, session_id, user_id)
+    if session.mode == SessionMode.DEMO:
+        if session.status != SessionStatus.COMPLETED:
+            repo.update_status(session, SessionStatus.COMPLETED)
+        return CompletionResponse(session_id=session_id, message="Session completed.")
+    if session.status == SessionStatus.COMPLETED and not session.finalization_pending:
+        return CompletionResponse(session_id=session_id, message="Session completed.")
+    if not session.finalization_pending:
+        session.finalization_pending = True
         repo.update_status(session, SessionStatus.COMPLETED)
-        if session.mode != SessionMode.DEMO:
-            try:
-                result = await ai.delete_session(session_id)
-                for payload in result.get("analysis_events", []):
-                    event = AnalysisEventMessage.model_validate(payload)
-                    if event.stream_id != session.id or event.model_id != session.model_version:
-                        raise AppError("AI_EVENT_MISMATCH", "AI completion event does not match the session.", 502)
-                    persist_analysis_event(db, session, event)
-            except AppError as exc:
-                # The persisted session and caption history remain closed even if AI is offline.
-                logger.warning("AI cleanup failed for completed session %s: %s", session_id, exc.code)
+    try:
+        await finalize_live_session(db, session, ai)
+    except AppError as exc:
+        if exc.code == "SESSION_NOT_FOUND":
+            session.finalization_pending = False
+            repo.update_status(session, SessionStatus.FAILED)
+            raise AppError("AI_FINALIZATION_LOST", "AI session ended before its final events could be retrieved.", 502) from exc
+        logger.warning("AI finalization pending for session %s: %s", session_id, exc.code)
+        return CompletionResponse(completed=False, session_id=session_id,
+                                  message="Session stopped; final AI events are pending.", finalization_pending=True)
     return CompletionResponse(session_id=session_id, message="Session completed.")
 
 
@@ -262,9 +270,9 @@ async def list_predictions(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
+    user_id: str | None = Depends(current_user),
 ) -> PredictionListResponse:
-    if SessionRepository(db).get(session_id) is None:
-        raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
+    owned_session(db, session_id, user_id)
     items, total = PredictionRepository(db).list_for_session(session_id, limit, offset)
     return PredictionListResponse(
         items=[prediction_to_response(item) for item in items],
@@ -280,9 +288,9 @@ async def list_caption_events(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
+    user_id: str | None = Depends(current_user),
 ) -> CaptionEventListResponse:
-    if SessionRepository(db).get(session_id) is None:
-        raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
+    owned_session(db, session_id, user_id)
     query = select(CaptionEventModel).where(CaptionEventModel.session_id == session_id)
     total = (
         db.scalar(
@@ -301,9 +309,8 @@ async def list_caption_events(
 
 
 @router.get("/api/v1/sessions/{session_id}/captions", response_model=CaptionListResponse)
-async def list_captions(session_id: str, db: Session = Depends(get_db)) -> CaptionListResponse:
-    if SessionRepository(db).get(session_id) is None:
-        raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
+async def list_captions(session_id: str, db: Session = Depends(get_db), user_id: str | None = Depends(current_user)) -> CaptionListResponse:
+    owned_session(db, session_id, user_id)
     items = db.scalars(
         select(CaptionModel)
         .where(CaptionModel.session_id == session_id)

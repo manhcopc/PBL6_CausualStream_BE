@@ -117,3 +117,10 @@ class AIServiceClient:
 
     async def system_status(self) -> dict[str, Any]:
         return await self._request("GET", "/internal/v1/system/status")
+
+    async def active_session_ids(self) -> set[str]:
+        payload = await self._request("GET", "/internal/v1/sessions/active")
+        ids = payload.get("session_ids")
+        if not isinstance(ids, list) or not all(isinstance(value, str) for value in ids):
+            raise AppError("INVALID_AI_RESPONSE", "AI session list is invalid.", 502)
+        return set(ids)

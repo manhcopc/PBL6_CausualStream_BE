@@ -14,7 +14,7 @@ Backend là repo Git riêng. Render chỉ thấy mã đã commit và push lên r
 
    Nếu mật khẩu có ký tự đặc biệt như `@`, `/`, `#`, `%`, hãy URL-encode phần mật khẩu trong connection string. Không đưa mật khẩu hoặc connection string thật vào Git, Vercel hay trình duyệt.
 
-Backend dùng SQLAlchemy và Alembic trực tiếp với PostgreSQL; không cần Supabase URL, anon key hay service role key.
+Backend dùng SQLAlchemy và Alembic trực tiếp với PostgreSQL. Supabase Auth được dùng riêng để xác thực người dùng; Backend cần project URL và publishable key, không cần service role key.
 
 ## 2. Tạo Web Service trên Render
 
@@ -28,6 +28,9 @@ Backend dùng SQLAlchemy và Alembic trực tiếp với PostgreSQL; không cầ
    | `DATABASE_URL` | Chuỗi Session pooler đã đổi sang `postgresql+psycopg://...` ở bước 1 |
    | `CORS_ALLOWED_ORIGINS` | Origin Vercel chính xác, ví dụ `https://ten-du-an.vercel.app` (không có `/` cuối) |
    | `AI_SERVICE_URL` | Địa chỉ HTTPS của AI trên Mac **sau khi** thiết lập đường kết nối có xác thực; chưa khai báo biến này trong lần deploy DEMO đầu |
+   | `AUTH_MODE` | `supabase` (mặc định; không tắt trên Render) |
+   | `SUPABASE_URL` | Project URL dạng `https://PROJECT_REF.supabase.co` |
+   | `SUPABASE_PUBLISHABLE_KEY` | Publishable key hoặc legacy anon key của cùng project |
 
    Nếu cần giữ môi trường phát triển, `CORS_ALLOWED_ORIGINS` nhận danh sách phân tách bằng dấu phẩy, ví dụ `https://ten-du-an.vercel.app,http://localhost:5173`.
 
@@ -39,6 +42,8 @@ Backend dùng SQLAlchemy và Alembic trực tiếp với PostgreSQL; không cầ
    ```
 
    `/healthz` trả `{"status":"ok"}`. `/readyz` xác nhận truy cập database; khi AI chưa kết nối, `ai_service` có thể là `OFFLINE`.
+
+6. Trong Supabase → Authentication, tạo tài khoản cho từng người dùng. Phiên mới được gắn với ID người đã đăng nhập. Các phiên cũ trước migration không có chủ sở hữu và không xuất hiện trong tài khoản mới. API phiên yêu cầu Supabase access token; `/healthz` và `/readyz` vẫn dùng cho health check.
 
 `AI_SERVICE_URL=http://127.0.0.1:8001` chỉ đúng khi Backend chạy trên cùng máy với AI. Trên Render, địa chỉ này trỏ vào chính container Render và LIVE sẽ không hoạt động. Không mở AI public khi chưa có xác thực giữa Backend và AI.
 

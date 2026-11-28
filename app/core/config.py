@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     )
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     max_frame_size_mb: int = Field(default=5, alias="MAX_FRAME_SIZE_MB")
+    auth_mode: str = Field(default="supabase", alias="AUTH_MODE")
+    supabase_url: str | None = Field(default=None, alias="SUPABASE_URL")
+    supabase_publishable_key: SecretStr | None = Field(default=None, alias="SUPABASE_PUBLISHABLE_KEY")
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod
@@ -43,6 +46,8 @@ class Settings(BaseSettings):
         )
         if has_id != has_secret:
             raise ValueError("Cloudflare Access Client ID and Client Secret must be set together.")
+        if self.auth_mode not in {"supabase", "disabled"}:
+            raise ValueError("AUTH_MODE must be supabase or disabled.")
         return self
 
 
