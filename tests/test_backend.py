@@ -73,6 +73,11 @@ async def test_selected_model_profile_is_saved_and_unavailable_model_is_rejected
     async with await async_client() as ac:
         catalog = await ac.get("/api/v1/models")
         assert len(catalog.json()["items"]) == 2
+        benchmarks = {item["model_id"]: item["latency_benchmark"]
+                      for item in catalog.json()["items"]}
+        assert benchmarks["full075"]["cpu_median_ms"] == 4082
+        assert benchmarks["pbl6:s2vt_scratch"]["mps_median_ms"] == 28.58
+        assert benchmarks["pbl6:s2vt_scratch"]["mps_experimental"] is True
         missing = await ac.post("/api/v1/sessions", json={
             "source": "VIDEO", "mode": "LIVE", "model_id": "full075",
         })

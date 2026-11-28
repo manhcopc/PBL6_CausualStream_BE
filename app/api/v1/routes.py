@@ -36,6 +36,7 @@ from app.schemas.streaming import AnalysisEventMessage
 from app.services.ai_client import AIServiceClient
 from app.services.demo import DEMO_MODEL_VERSION, DEMO_SCENARIOS, event_response
 from app.services.demo import advance_demo as advance_local_demo
+from app.services.model_benchmarks import MODEL_LATENCY_BENCHMARKS
 from app.services.streaming import persist_analysis_event
 from app.services.validation import validate_session_request, validate_upload
 
@@ -331,7 +332,10 @@ async def current_model(ai: AIServiceClient = Depends(get_ai_client)) -> ModelIn
 
 @router.get("/api/v1/models", response_model=ModelCatalogResponse)
 async def available_models(ai: AIServiceClient = Depends(get_ai_client)) -> ModelCatalogResponse:
-    return await ai.get_models()
+    catalog = await ai.get_models()
+    for model in catalog.items:
+        model.latency_benchmark = MODEL_LATENCY_BENCHMARKS.get(model.model_id)
+    return catalog
 
 
 @router.get("/api/v1/system/status", response_model=SystemStatusResponse)

@@ -121,6 +121,17 @@ class CaptionEventResponse(BaseModel):
     event_payload: dict[str, Any] | None = None
 
 
+class ModelLatencyBenchmark(BaseModel):
+    cpu_median_ms: float = Field(ge=0)
+    mps_median_ms: float = Field(ge=0)
+    observations: int = Field(ge=1)
+    measured_at: str
+    hardware: str
+    input_description: str
+    mps_experimental: bool = False
+    source: str
+
+
 class ModelCatalogItem(BaseModel):
     model_id: str
     name: str
@@ -132,6 +143,7 @@ class ModelCatalogItem(BaseModel):
     window_ms: int
     inference_interval_ms: int
     output_types: list[str]
+    latency_benchmark: ModelLatencyBenchmark | None = None
 
 
 class ModelCatalogResponse(BaseModel):
