@@ -40,6 +40,8 @@ from app.services.finalization import finalize_live_session
 from app.services.model_benchmarks import MODEL_LATENCY_BENCHMARKS
 from app.services.validation import validate_session_request, validate_upload
 
+SELECTABLE_MODEL_IDS = frozenset({"full075", "scratch110k", "causal_edge_live"})
+
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
@@ -107,6 +109,8 @@ async def create_session(
         return session_to_response(SessionRepository(db).create(payload, DEMO_MODEL_VERSION, user_id))
 
     if payload.model_id:
+        if payload.model_id not in SELECTABLE_MODEL_IDS:
+            raise AppError("UNKNOWN_MODEL", "Selected model is not in the catalog.", 422)
         catalog = await ai.get_models()
         selected = next((item for item in catalog.items if item.model_id == payload.model_id), None)
         if selected is None:
@@ -117,6 +121,8 @@ async def create_session(
         initial_version = payload.model_id
     else:
         model_info = await ai.get_model_info()
+        if model_info.model_version.startswith("pbl6:"):
+            raise AppError("UNKNOWN_MODEL", "Selected model is not in the catalog.", 422)
         validate_session_request(payload, SessionMode.LIVE in model_info.supported_modes)
         initial_version = model_info.model_version
     repo = SessionRepository(db)
@@ -340,6 +346,7 @@ async def current_model(ai: AIServiceClient = Depends(get_ai_client)) -> ModelIn
 @router.get("/api/v1/models", response_model=ModelCatalogResponse)
 async def available_models(ai: AIServiceClient = Depends(get_ai_client)) -> ModelCatalogResponse:
     catalog = await ai.get_models()
+    catalog.items = [model for model in catalog.items if model.model_id in SELECTABLE_MODEL_IDS]
     for model in catalog.items:
         model.latency_benchmark = MODEL_LATENCY_BENCHMARKS.get(model.model_id)
     return catalog

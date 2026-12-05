@@ -19,6 +19,7 @@ from app.core.errors import AppError
 from app.database.session import Base, get_db
 from app.main import app
 from app.models.caption import CaptionEventModel
+from app.models.user import UserModel
 from app.repositories.sessions import SessionRepository
 from app.schemas.contracts import (
     ModelCatalogResponse,
@@ -86,6 +87,12 @@ async def test_supabase_auth_outage_is_not_reported_as_invalid_login(monkeypatch
 
 @pytest.mark.asyncio
 async def test_user_only_sees_and_changes_owned_sessions(test_db):
+    with test_db() as db:
+        now = datetime.now(UTC)
+        for user_id in ("user-a", "user-b"):
+            db.add(UserModel(id=user_id, email_normalized=f"{user_id}@example.com",
+                             status="active", email_verified_at=now, created_at=now, updated_at=now))
+        db.commit()
     app.dependency_overrides[current_user] = lambda: "user-a"
     async with await async_client() as ac:
         first = await ac.post("/api/v1/sessions", json={
@@ -110,6 +117,10 @@ def test_websocket_rejects_another_users_session(test_db, monkeypatch):
     import app.api.v1.streaming as streaming_routes
 
     with test_db() as db:
+        now = datetime.now(UTC)
+        db.add(UserModel(id="owner-a", email_normalized="owner-a@example.com",
+                         status="active", email_verified_at=now, created_at=now, updated_at=now))
+        db.commit()
         session = SessionRepository(db).create(
             SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
                                  model_id="full075"), "full075", "owner-a",
@@ -171,16 +182,18 @@ async def test_selected_model_profile_is_saved_and_unavailable_model_is_rejected
     class SelectingAI:
         async def get_models(self):
             return ModelCatalogResponse.model_validate({"items": [
-                {"model_id": "pbl6:s2vt_scratch", "name": "S2VT", "available": True,
-                 "loaded": False, "streaming_ready": True, "sample_frames": 8,
-                 "frame_interval_ms": 250, "window_ms": 1750,
-                 "inference_interval_ms": 1500, "output_types": ["micro_step"],
-                 "training_evaluation": [{"dataset": "Validation ghi trong manifest", "epoch": 59,
-                                          "metrics": {"LS": 0.25}, "source": "MANIFEST.json"}]},
+                {"model_id": "scratch110k", "name": "Scratch110k", "available": True,
+                 "loaded": False, "streaming_ready": True, "sample_frames": 16,
+                 "frame_interval_ms": 250, "window_ms": 4000,
+                 "inference_interval_ms": 4000, "output_types": ["caption"]},
                 {"model_id": "full075", "name": "Full075", "available": False,
                  "loaded": False, "streaming_ready": False, "sample_frames": 4,
                  "frame_interval_ms": 500, "window_ms": 1500,
                  "inference_interval_ms": 3000, "output_types": ["caption"]},
+                {"model_id": "pbl6:s2vt_scratch", "name": "Retired model", "available": True,
+                 "loaded": False, "streaming_ready": True, "sample_frames": 8,
+                 "frame_interval_ms": 250, "window_ms": 1750,
+                 "inference_interval_ms": 1500, "output_types": ["micro_step"]},
             ]})
 
         async def create_session(self, session_id, mode, scenario_id, model_id):
@@ -191,30 +204,35 @@ async def test_selected_model_profile_is_saved_and_unavailable_model_is_rejected
     async with await async_client() as ac:
         catalog = await ac.get("/api/v1/models")
         assert len(catalog.json()["items"]) == 2
+        assert {item["model_id"] for item in catalog.json()["items"]} == {"full075", "scratch110k"}
         benchmarks = {item["model_id"]: item["latency_benchmark"]
                       for item in catalog.json()["items"]}
         assert benchmarks["full075"]["cpu_median_ms"] == 4082
-        assert benchmarks["pbl6:s2vt_scratch"]["mps_median_ms"] == 28.58
-        assert benchmarks["pbl6:s2vt_scratch"]["mps_experimental"] is True
-        assert catalog.json()["items"][0]["training_evaluation"][0]["metrics"]["LS"] == 0.25
+        assert benchmarks["scratch110k"]["mps_median_ms"] == 386.20
+        assert benchmarks["scratch110k"]["mps_experimental"] is False
+        assert catalog.json()["items"][0]["training_evaluation"] == []
+        retired = await ac.post("/api/v1/sessions", json={
+            "source": "VIDEO", "mode": "LIVE", "model_id": "pbl6:s2vt_scratch",
+        })
+        assert retired.status_code == 422
         missing = await ac.post("/api/v1/sessions", json={
             "source": "VIDEO", "mode": "LIVE", "model_id": "full075",
         })
         assert missing.status_code == 503
         created = await ac.post("/api/v1/sessions", json={
-            "source": "VIDEO", "mode": "LIVE", "model_id": "pbl6:s2vt_scratch",
+            "source": "VIDEO", "mode": "LIVE", "model_id": "scratch110k",
         })
         assert created.status_code == 200, created.text
         assert created.json()["frame_interval_ms"] == 250
         saved = await ac.get(f"/api/v1/sessions/{created.json()['session_id']}")
-        assert saved.json()["model_id"] == "pbl6:s2vt_scratch"
+        assert saved.json()["model_id"] == "scratch110k"
 
 
 def test_analysis_event_relay_and_history(test_db):
     with test_db() as db:
         session = SessionRepository(db).create(
             SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
-                                 model_id="pbl6:s2vt_scratch"), "pbl6:s2vt_scratch"
+                                 model_id="scratch110k"), "scratch110k"
         )
         sid = session.id
 
@@ -234,7 +252,7 @@ def test_analysis_event_relay_and_history(test_db):
                     "frame_index": self.frame["frame_index"],
                     "timestamp_ms": self.frame["timestamp_ms"],
                     "event_id": "chapter-1", "event_type": "chapter_summary",
-                    "model_id": "pbl6:s2vt_scratch", "start_ms": 0,
+                    "model_id": "scratch110k", "start_ms": 0,
                     "end_ms": self.frame["timestamp_ms"], "caption": "Một người đi bộ",
                     "payload": {"title_vi": "Một người đi bộ", "num_steps": 3}})
             return json.dumps({"type": "no_event", "stream_id": sid,
@@ -258,11 +276,11 @@ def test_analysis_event_relay_and_history(test_db):
         assert history["items"][0]["event_payload"]["num_steps"] == 3
 
 
-def test_model_session_filter_and_pbl6_latency_are_persisted(test_db):
+def test_model_session_filter_and_event_latency_are_persisted(test_db):
     with test_db() as db:
         first = SessionRepository(db).create(
             SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
-                                 model_id="pbl6:s2vt_scratch"), "pbl6:s2vt_scratch"
+                                 model_id="scratch110k"), "scratch110k"
         )
         SessionRepository(db).create(
             SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
@@ -270,16 +288,16 @@ def test_model_session_filter_and_pbl6_latency_are_persisted(test_db):
         )
         second = SessionRepository(db).create(
             SessionCreateRequest(source=SessionSource.CAMERA, mode=SessionMode.LIVE,
-                                 model_id="pbl6:s2vt_scratch"), "pbl6:s2vt_scratch"
+                                 model_id="scratch110k"), "scratch110k"
         )
         legacy = SessionRepository(db).create(
             SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE),
-            "pbl6:s2vt_scratch",
+            "scratch110k",
         )
         persist_analysis_event(db, first, AnalysisEventMessage(
             stream_id=first.id, frame_index=4, timestamp_ms=1750,
             event_id="micro-step-1", event_type="micro_step",
-            model_id="pbl6:s2vt_scratch", start_ms=0, end_ms=1750,
+            model_id="scratch110k", start_ms=0, end_ms=1750,
             caption="Một người đi bộ", payload={
                 "latency_ms": 26.4, "model_latency_ms": 11.8, "confidence": 0.8,
             },
@@ -287,16 +305,16 @@ def test_model_session_filter_and_pbl6_latency_are_persisted(test_db):
         ids = {first.id, second.id, legacy.id}
 
     with TestClient(app) as ac:
-        page = ac.get("/api/v1/sessions", params={"model_id": "pbl6:s2vt_scratch", "limit": 1})
+        page = ac.get("/api/v1/sessions", params={"model_id": "scratch110k", "limit": 1})
         assert page.status_code == 200
         assert page.json()["total"] == 3
         assert page.json()["items"][0]["session_id"] in ids
         page_two = ac.get("/api/v1/sessions", params={
-            "model_id": "pbl6:s2vt_scratch", "limit": 1, "offset": 1,
+            "model_id": "scratch110k", "limit": 1, "offset": 1,
         })
         assert page_two.json()["total"] == 3
         page_three = ac.get("/api/v1/sessions", params={
-            "model_id": "pbl6:s2vt_scratch", "limit": 1, "offset": 2,
+            "model_id": "scratch110k", "limit": 1, "offset": 2,
         })
         assert {page.json()["items"][0]["session_id"],
                 page_two.json()["items"][0]["session_id"],
@@ -307,13 +325,42 @@ def test_model_session_filter_and_pbl6_latency_are_persisted(test_db):
         assert event["processing_delay_ms"] == 26.4
 
 
+def test_causal_edge_events_are_saved_with_track_details(test_db):
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="causal_edge_live"), "causal_edge_live",
+        )
+        persist_analysis_event(db, session, AnalysisEventMessage(
+            stream_id=session.id, frame_index=4, timestamp_ms=1000,
+            event_id="edge-person-1", event_type="person_caption",
+            model_id="causal_edge_live", start_ms=0, end_ms=1000,
+            caption="A person stands by the counter.",
+            payload={"track_id": "E7", "action": "unknown", "clarity": "high"},
+        ))
+        persist_analysis_event(db, session, AnalysisEventMessage(
+            stream_id=session.id, frame_index=16, timestamp_ms=4000,
+            event_id="edge-action-1", event_type="action_event",
+            model_id="causal_edge_live", start_ms=0, end_ms=4000,
+            caption="Person #7 is by the counter.",
+            payload={"track_id": "E7", "action": "unknown", "faithful": True},
+        ))
+        session_id = session.id
+
+    with test_db() as db:
+        saved = db.query(CaptionEventModel).filter_by(session_id=session_id).order_by(CaptionEventModel.event_index).all()
+        assert [event.event_type for event in saved] == ["person_caption", "action_event"]
+        assert [event.event_index for event in saved] == [0, 1]
+        assert json.loads(saved[1].event_payload)["track_id"] == "E7"
+
+
 @pytest.mark.asyncio
 async def test_completion_persists_final_chapter_from_ai(test_db):
     with test_db() as db:
         session = SessionRepository(db).create(
             SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
-                                 model_id="pbl6:online_lvc_chapter_scratch"),
-            "pbl6:online_lvc_chapter_scratch",
+                                 model_id="scratch110k"),
+            "scratch110k",
         )
         sid = session.id
 
@@ -323,7 +370,7 @@ async def test_completion_persists_final_chapter_from_ai(test_db):
                 "type": "analysis_event", "stream_id": session_id,
                 "frame_index": 8, "timestamp_ms": 2000,
                 "event_id": "final-chapter", "event_type": "chapter_summary",
-                "model_id": "pbl6:online_lvc_chapter_scratch", "start_ms": 0,
+                "model_id": "scratch110k", "start_ms": 0,
                 "end_ms": 2000, "caption": "Tóm tắt chương",
                 "payload": {"title_vi": "Tóm tắt chương"},
             }]}
@@ -341,8 +388,8 @@ async def test_completion_retries_after_ai_outage(test_db):
     with test_db() as db:
         session = SessionRepository(db).create(
             SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
-                                 model_id="pbl6:online_lvc_chapter_scratch"),
-            "pbl6:online_lvc_chapter_scratch",
+                                 model_id="scratch110k"),
+            "scratch110k",
         )
         sid = session.id
 
@@ -357,7 +404,7 @@ async def test_completion_retries_after_ai_outage(test_db):
                 "type": "analysis_event", "stream_id": session_id,
                 "frame_index": 8, "timestamp_ms": 2000,
                 "event_id": "recovered-chapter", "event_type": "chapter_summary",
-                "model_id": "pbl6:online_lvc_chapter_scratch", "start_ms": 0,
+                "model_id": "scratch110k", "start_ms": 0,
                 "end_ms": 2000, "caption": "Chương cuối",
                 "payload": {"title_vi": "Chương cuối"},
             }]}

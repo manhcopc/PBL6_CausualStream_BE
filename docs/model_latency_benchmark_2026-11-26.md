@@ -9,16 +9,10 @@ its own process, after one warm-up, with MPS synchronized around each timing.
 | --- | ---: | ---: | ---: |
 | `full075` | 4082 | 1800 | 2 |
 | `scratch110k` | 149.88 | 386.20 | 3 |
-| `pbl6:online_lvc_chapter_scratch` | 174.54 | 104.46 | 3 |
-| `pbl6:online_lvc_scratch` | 107.68 | 62.47 | 3 |
-| `pbl6:temporal_attn_scratch` | 109.10 | 38.71 | 3 |
-| `pbl6:s2vt_scratch` | 80.93 | 28.58 | 3 |
 
 Full075 used four frames from two scenes in `demo.mp4`; CPU ran FP32 and MPS
-ran FP16. Scratch110k used 16 frames per clip, and PBL6 models used eight
-frames per clip from three clips in `sample_trinhcaphe_22s.mp4`. The four PBL6
-MPS measurements were experimental, with unsupported operations falling back
-to CPU; their current service runtime uses CPU.
+ran FP16. Scratch110k used 16 frames per clip from three clips in
+`sample_trinhcaphe_22s.mp4`.
 
 Times include model inference only. They exclude frame collection, network
 transfer, person detection, multi-region handling, and chapter summarization.

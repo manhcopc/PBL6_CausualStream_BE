@@ -29,6 +29,12 @@ class Settings(BaseSettings):
     auth_mode: str = Field(default="supabase", alias="AUTH_MODE")
     supabase_url: str | None = Field(default=None, alias="SUPABASE_URL")
     supabase_publishable_key: SecretStr | None = Field(default=None, alias="SUPABASE_PUBLISHABLE_KEY")
+    public_frontend_url: str | None = Field(default=None, alias="PUBLIC_FRONTEND_URL")
+    smtp_host: str | None = Field(default=None, alias="SMTP_HOST")
+    smtp_port: int = Field(default=587, alias="SMTP_PORT")
+    smtp_username: str | None = Field(default=None, alias="SMTP_USERNAME")
+    smtp_password: SecretStr | None = Field(default=None, alias="SMTP_PASSWORD")
+    smtp_from_email: str | None = Field(default=None, alias="SMTP_FROM_EMAIL")
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod
@@ -46,8 +52,10 @@ class Settings(BaseSettings):
         )
         if has_id != has_secret:
             raise ValueError("Cloudflare Access Client ID and Client Secret must be set together.")
-        if self.auth_mode not in {"supabase", "disabled"}:
-            raise ValueError("AUTH_MODE must be supabase or disabled.")
+        if self.auth_mode not in {"supabase", "local", "disabled"}:
+            raise ValueError("AUTH_MODE must be supabase, local, or disabled.")
+        if self.auth_mode == "local" and not self.public_frontend_url:
+            raise ValueError("PUBLIC_FRONTEND_URL is required for local authentication.")
         return self
 
 

@@ -30,14 +30,4 @@ def _benchmark(
 MODEL_LATENCY_BENCHMARKS = {
     "full075": _benchmark(4082, 1800, 2, "4 frame, 2 cảnh demo; CPU FP32, MPS FP16"),
     "scratch110k": _benchmark(149.88, 386.20, 3, "16 frame, 3 đoạn video"),
-    "pbl6:online_lvc_chapter_scratch": _benchmark(
-        174.54, 104.46, 3, "8 frame, 3 đoạn video", True
-    ),
-    "pbl6:online_lvc_scratch": _benchmark(
-        107.68, 62.47, 3, "8 frame, 3 đoạn video", True
-    ),
-    "pbl6:temporal_attn_scratch": _benchmark(
-        109.10, 38.71, 3, "8 frame, 3 đoạn video", True
-    ),
-    "pbl6:s2vt_scratch": _benchmark(80.93, 28.58, 3, "8 frame, 3 đoạn video", True),
 }

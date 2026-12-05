@@ -98,7 +98,10 @@ class AIServiceClient:
         return await self._request("POST", f"/internal/v1/sessions/{session_id}/resume")
 
     async def delete_session(self, session_id: str) -> dict[str, Any]:
-        return await self._request("DELETE", f"/internal/v1/sessions/{session_id}")
+        return await self._request(
+            "DELETE", f"/internal/v1/sessions/{session_id}",
+            timeout=max(self.settings.ai_service_timeout_seconds, 60),
+        )
 
     async def get_model_info(self) -> ModelInfoResponse:
         payload = await self._request("GET", "/internal/v1/models/current")

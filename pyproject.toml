@@ -15,6 +15,8 @@ dependencies = [
   "psycopg[binary]>=3.2,<4",
   "alembic>=1.13.0",
   "websockets>=15.0",
+  "argon2-cffi>=23.1.0,<26",
+  "email-validator>=2.2,<3",
 ]
 
 [project.optional-dependencies]

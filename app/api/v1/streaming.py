@@ -20,6 +20,7 @@ from app.schemas.streaming import (
 )
 from app.services.ai_stream import AIStreamClient, AIStreamUnavailable
 from app.services.auth import websocket_user
+from app.services.local_auth import authenticate_websocket
 from app.services.streaming import (
     persist_analysis_event,
     persist_caption_event,
@@ -56,7 +57,8 @@ async def stream_frames(
     settings: Settings = Depends(get_settings),
 ) -> None:
     try:
-        user_id = await websocket_user(websocket, settings)
+        user_id = (authenticate_websocket(websocket, db, settings)
+                   if settings.auth_mode == "local" else await websocket_user(websocket, settings))
     except AppError:
         await websocket.close(code=4401)
         return
@@ -81,6 +83,12 @@ async def stream_frames(
         async with ai.connect(session_id) as upstream:
             while True:
                 payload = await websocket.receive_json()
+                if settings.auth_mode == "local":
+                    try:
+                        authenticate_websocket(websocket, db, settings)
+                    except AppError:
+                        await websocket.close(code=4401)
+                        return
                 frame = stream_input_adapter.validate_python(payload)
                 if frame.stream_id != session_id:
                     await send_error(
