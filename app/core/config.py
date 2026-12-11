@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     )
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     max_frame_size_mb: int = Field(default=5, alias="MAX_FRAME_SIZE_MB")
+    video_storage_dir: str = Field(default="./video-data", alias="VIDEO_STORAGE_DIR")
+    evidence_bucket: str | None = Field(default=None, alias="EVIDENCE_BUCKET")
     auth_mode: str = Field(default="supabase", alias="AUTH_MODE")
     supabase_url: str | None = Field(default=None, alias="SUPABASE_URL")
     supabase_publishable_key: SecretStr | None = Field(default=None, alias="SUPABASE_PUBLISHABLE_KEY")

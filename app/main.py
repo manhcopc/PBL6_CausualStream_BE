@@ -8,9 +8,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.auth import router as auth_router
 from app.api.v1.routes import router
 from app.api.v1.streaming import router as streaming_router
+from app.api.v1.video import router as video_router
 from app.core.config import get_settings
 from app.core.errors import AppError, app_error_handler
 from app.services.session_reconciliation import reconciliation_loop
+from app.services.video_worker import video_worker
 
 settings = get_settings()
 logging.basicConfig(level=settings.log_level.upper())
@@ -18,15 +20,16 @@ logging.basicConfig(level=settings.log_level.upper())
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    task = asyncio.create_task(reconciliation_loop(settings))
+    tasks = [
+        asyncio.create_task(reconciliation_loop(settings)),
+        asyncio.create_task(video_worker(settings)),
+    ]
     try:
         yield
     finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(
@@ -46,3 +49,4 @@ app.add_middleware(
 app.include_router(router)
 app.include_router(auth_router)
 app.include_router(streaming_router)
+app.include_router(video_router)

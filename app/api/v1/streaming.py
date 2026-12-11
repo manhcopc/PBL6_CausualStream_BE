@@ -1,16 +1,21 @@
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from websockets.exceptions import ConnectionClosed
 
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError
 from app.database.session import get_db
+from app.models.video_analysis import VideoJobModel
 from app.repositories.sessions import SessionRepository
 from app.schemas.contracts import SessionMode, SessionStatus
 from app.schemas.streaming import (
     AnalysisEventMessage,
     CaptionMessage,
+    FrameMessage,
     NoEventMessage,
     ObservationMessage,
     SegmentBatchMessage,
@@ -19,7 +24,9 @@ from app.schemas.streaming import (
     stream_input_adapter,
 )
 from app.services.ai_stream import AIStreamClient, AIStreamUnavailable
+from app.services.analysis_windows import close_windows
 from app.services.auth import websocket_user
+from app.services.live_evidence import remember_frame, save_live_image
 from app.services.local_auth import authenticate_websocket
 from app.services.streaming import (
     persist_analysis_event,
@@ -67,6 +74,9 @@ async def stream_frames(
     if session is None or (user_id is not None and session.owner_id != user_id):
         await send_error(websocket, "SESSION_NOT_FOUND", "Session was not found.", 4404)
         return
+    if db.scalar(select(VideoJobModel.id).where(VideoJobModel.session_id == session.id)):
+        await send_error(websocket, "VIDEO_JOB_MANAGED", "Backend processes this video.", 4409)
+        return
     if session.mode != SessionMode.LIVE:
         await send_error(
             websocket,
@@ -110,6 +120,15 @@ async def stream_frames(
                     )
                     return
 
+                created = session.created_at
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=UTC)
+                elapsed_ms = int((datetime.now(UTC) - created).total_seconds() * 1000)
+                if frame.timestamp_ms > elapsed_ms + 60_000:
+                    await send_error(websocket, "TIMESTAMP_OUT_OF_RANGE", "Frame timestamp is too far ahead.", 4400)
+                    return
+                people = []
+                analysis_events = []
                 await upstream.send(frame.model_dump_json())
                 while True:
                     response = parse_stream_response(await upstream.recv())
@@ -123,6 +142,9 @@ async def stream_frames(
                                 await send_error(websocket, "AI_MODEL_MISMATCH", "AI event uses another model.", 4502)
                                 return
                             persist_analysis_event(db, session, response)
+                            analysis_events.append(response.event_id)
+                        else:
+                            people = response.persons
                         await websocket.send_json(response.model_dump(mode="json"))
                         continue
                     break
@@ -169,7 +191,19 @@ async def stream_frames(
                         await send_error(websocket, "AI_FRAME_MISMATCH", "AI result belongs to another frame.", 4502)
                         return
                     record_processed_frame(db, session, frame.frame_index)
+                if isinstance(frame, FrameMessage):
+                    remember_frame(session.id, frame.timestamp_ms, frame.image_b64, people)
+                if isinstance(response, SegmentBatchMessage):
+                    analysis_events.extend(segment.event_id for segment in response.segments if segment.caption)
+                elif isinstance(response, CaptionMessage):
+                    analysis_events.append(response.event_id)
+                if frame.timestamp_ms > session.analysis_progress_ms:
+                    session.analysis_progress_ms = frame.timestamp_ms
+                    close_windows(db, session.id, frame.timestamp_ms)
+                    db.commit()
                 await websocket.send_json(response.model_dump(mode="json"))
+                for event_id in analysis_events:
+                    await save_live_image(db, settings, session.id, event_id)
     except WebSocketDisconnect:
         return
     except ValidationError as exc:

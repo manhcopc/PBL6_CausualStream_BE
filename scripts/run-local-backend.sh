@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+# macOS LaunchAgents do not inherit the interactive shell's Homebrew paths.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 cd "$(dirname "$0")/.."
 set -a
 . ./.env.local-deploy

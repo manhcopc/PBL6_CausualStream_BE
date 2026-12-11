@@ -15,4 +15,5 @@ htmlcov/
 *.sqlite3
 *.db-journal
 *.log
+video-data/
 .DS_Store

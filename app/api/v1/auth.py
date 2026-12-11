@@ -22,6 +22,7 @@ from app.services.local_auth import (
     create_auth_session,
     csrf_token,
     hash_password,
+    mail_configured,
     normalize_email,
     require_mail,
     resolve_auth_session,
@@ -69,8 +70,7 @@ def action_context(request: Request, settings: Settings, label: str, email: str 
 @router.get("/config")
 def auth_config(settings: Settings = Depends(get_settings)) -> dict[str, bool]:
     local_only(settings)
-    enabled = bool(settings.smtp_host and settings.smtp_from_email and settings.public_frontend_url
-                   and bool(settings.smtp_username) == bool(settings.smtp_password))
+    enabled = mail_configured(settings)
     return {"registration_enabled": enabled, "password_reset_enabled": enabled}
 
 

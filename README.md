@@ -1,5 +1,7 @@
 # CausalStream Backend
 
+Hướng dẫn cài mới trên **macOS / Windows**: [PORTABLE_SETUP.md](PORTABLE_SETUP.md).
+
 FastAPI service that owns sessions, caption history, the public REST API and the WebSocket gateway to the AI service. This directory is an independent repository.
 
 Deployment on Render with Supabase: [DEPLOY_RENDER_SUPABASE.md](DEPLOY_RENDER_SUPABASE.md).

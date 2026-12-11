@@ -10,6 +10,7 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.database.session import SessionLocal
 from app.models.session import SessionModel
+from app.models.video_analysis import VideoJobModel
 from app.repositories.sessions import SessionRepository
 from app.schemas.contracts import SessionMode, SessionStatus
 from app.services.ai_client import AIServiceClient
@@ -29,6 +30,7 @@ async def reconcile_sessions(settings: Settings, ai: AIServiceClient) -> int:
     with SessionLocal() as db:
         sessions = db.scalars(select(SessionModel).where(
             SessionModel.mode == SessionMode.LIVE,
+            ~select(VideoJobModel.id).where(VideoJobModel.session_id == SessionModel.id).exists(),
             SessionModel.status.in_([SessionStatus.ACTIVE, SessionStatus.PAUSED]),
             SessionModel.created_at < cutoff,
         )).all()

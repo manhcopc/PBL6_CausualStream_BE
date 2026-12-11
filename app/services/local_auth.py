@@ -5,12 +5,14 @@ import hashlib
 import hmac
 import secrets
 import smtplib
+import ssl
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
+import certifi
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 from email_validator import EmailNotValidError, validate_email
@@ -99,10 +101,19 @@ def client_ip(request: Request) -> str:
     return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "unknown")
 
 
+def mail_configured(settings: Settings) -> bool:
+    return bool(
+        settings.smtp_host
+        and settings.smtp_from_email
+        and settings.public_frontend_url
+        and settings.smtp_username
+        and settings.smtp_password
+        and settings.smtp_password.get_secret_value()
+    )
+
+
 def require_mail(settings: Settings) -> None:
-    if not settings.smtp_host or not settings.smtp_from_email or not settings.public_frontend_url:
-        raise AppError("EMAIL_NOT_CONFIGURED", "Email registration is not configured.", 503)
-    if bool(settings.smtp_username) != bool(settings.smtp_password):
+    if not mail_configured(settings):
         raise AppError("EMAIL_NOT_CONFIGURED", "Email registration is not configured.", 503)
 
 
@@ -114,7 +125,7 @@ def _send_mail(settings: Settings, recipient: str, subject: str, url: str) -> No
     message["Subject"] = subject
     message.set_content(f"CausalStream\n\nOpen this link to continue:\n{url}\n\nThis link expires in one hour.")
     with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as smtp:
-        smtp.starttls()
+        smtp.starttls(context=ssl.create_default_context(cafile=certifi.where()))
         if settings.smtp_username and settings.smtp_password:
             smtp.login(settings.smtp_username, settings.smtp_password.get_secret_value())
         smtp.send_message(message)

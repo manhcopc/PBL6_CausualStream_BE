@@ -37,7 +37,8 @@ def test_db(tmp_path):
 def local_client(test_db, monkeypatch):
     settings = Settings(AUTH_MODE="local", PUBLIC_FRONTEND_URL=ORIGIN,
                         CORS_ALLOWED_ORIGINS=ORIGIN, SMTP_HOST="mail.example.test",
-                        SMTP_FROM_EMAIL="noreply@example.com", _env_file=None)
+                        SMTP_FROM_EMAIL="noreply@example.com", SMTP_USERNAME="test",
+                        SMTP_PASSWORD="test-secret", _env_file=None)
     app.dependency_overrides[get_settings] = lambda: settings
     sent: list[tuple[str, str, str]] = []
 
@@ -58,6 +59,16 @@ def register_verified(client, sent, email):
     token = sent[-1][2]
     assert client.post("/api/v1/auth/verify-email", json={"token": token, "password": "a long test password"}).status_code == 200
     assert client.post("/api/v1/auth/verify-email", json={"token": token, "password": "a long test password"}).status_code == 400
+
+
+def test_registration_requires_smtp_credentials(local_client):
+    client, _sent, _db_factory = local_client
+    settings = Settings(AUTH_MODE="local", PUBLIC_FRONTEND_URL=ORIGIN,
+                        CORS_ALLOWED_ORIGINS=ORIGIN, SMTP_HOST="smtp.resend.com",
+                        SMTP_FROM_EMAIL="noreply@mail.happybeans.cloud", _env_file=None)
+    app.dependency_overrides[get_settings] = lambda: settings
+    assert client.get("/api/v1/auth/config").json()["registration_enabled"] is False
+    assert client.post("/api/v1/auth/register", json={"email": "person@example.com"}).status_code == 503
 
 
 def login(client, email):

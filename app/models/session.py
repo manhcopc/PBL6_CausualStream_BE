@@ -33,6 +33,7 @@ class SessionModel(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_frame_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    analysis_progress_ms: Mapped[int] = mapped_column(Integer, server_default="0")
     demo_cursor: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_event_index: Mapped[int] = mapped_column(Integer, nullable=False, default=-1)
     finalization_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

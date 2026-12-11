@@ -1,0 +1,314 @@
+import asyncio
+import shutil
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.api.v1.routes import SELECTABLE_MODEL_IDS, get_ai_client, owned_session
+from app.core.config import Settings, get_settings
+from app.core.errors import AppError
+from app.database.session import get_db
+from app.models.session import SessionModel
+from app.models.video_analysis import (
+    ActionEventModel,
+    AnalysisWindowModel,
+    EvidenceImageModel,
+    VideoJobModel,
+)
+from app.schemas.contracts import SessionMode, SessionSource, SessionStatus
+from app.services.ai_client import AIServiceClient
+from app.services.analysis_windows import window_actions
+from app.services.auth import current_user
+from app.services.video_media import CHUNK_BYTES, MAX_BYTES, read_evidence, video_path
+from app.services.video_worker import RETENTION
+
+router = APIRouter(prefix="/api/v1")
+
+
+class VideoRequest(BaseModel):
+    model_id: str
+    total_bytes: int = Field(gt=0, le=MAX_BYTES)
+
+
+def job_data(job: VideoJobModel) -> dict:
+    return {
+        "id": job.id,
+        "session_id": job.session_id,
+        "status": job.status,
+        "total_bytes": job.total_bytes,
+        "uploaded_bytes": job.uploaded_bytes,
+        "duration_ms": job.duration_ms,
+        "progress_ms": job.progress_ms,
+        "error": job.error_message,
+        "can_retry": bool(
+            job.status == "FAILED"
+            and job.temp_file_key
+            and job.total_bytes
+            and job.total_bytes == job.uploaded_bytes
+        ),
+        "file_deleted_at": job.file_deleted_at,
+    }
+
+
+def owned_job(db: Session, job_id: str, owner: str | None, *, lock: bool = False) -> VideoJobModel:
+    query = select(VideoJobModel).join(SessionModel).where(VideoJobModel.id == job_id)
+    if owner is not None:
+        query = query.where(SessionModel.owner_id == owner)
+    if lock:
+        query = query.with_for_update(of=VideoJobModel)
+    job = db.scalar(query)
+    if job is None:
+        raise AppError("VIDEO_JOB_NOT_FOUND", "Không tìm thấy phiên video.", 404)
+    return job
+
+
+@router.post("/video-jobs", status_code=201)
+async def create_video_job(
+    payload: VideoRequest,
+    db: Session = Depends(get_db),
+    owner: str | None = Depends(current_user),
+    ai: AIServiceClient = Depends(get_ai_client),
+    settings: Settings = Depends(get_settings),
+):
+    if not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe", "cwebp")):
+        raise AppError(
+            "VIDEO_DECODER_UNAVAILABLE", "Backend cần FFmpeg và cwebp để phân tích video.", 503
+        )
+    if payload.model_id not in SELECTABLE_MODEL_IDS:
+        raise AppError("UNKNOWN_MODEL", "Mô hình không có trong danh sách.", 422)
+    catalog = await ai.get_models()
+    if not any(
+        item.model_id == payload.model_id and item.available and item.streaming_ready
+        for item in catalog.items
+    ):
+        raise AppError("MODEL_NOT_AVAILABLE", "Mô hình chưa sẵn sàng.", 409)
+    now = datetime.now(UTC)
+    session = SessionModel(
+        id=str(uuid4()),
+        owner_id=owner,
+        source=SessionSource.VIDEO,
+        mode=SessionMode.LIVE,
+        status=SessionStatus.CREATED,
+        model_id=payload.model_id,
+        model_version=payload.model_id,
+        created_at=now,
+    )
+    job_id = str(uuid4())
+    upload_dir = video_path(settings, job_id).parent
+    upload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if shutil.disk_usage(upload_dir).free < payload.total_bytes + MAX_BYTES:
+        raise AppError("VIDEO_STORAGE_FULL", "Không đủ dung lượng cho video tạm.", 507)
+    job = VideoJobModel(
+        id=job_id,
+        session_id=session.id,
+        total_bytes=payload.total_bytes,
+        temp_file_key=job_id,
+        cleanup_after=now + RETENTION,
+    )
+    db.add(session)
+    db.flush()
+    db.add(job)
+    db.commit()
+    return job_data(job)
+
+
+@router.put("/video-jobs/{job_id}/chunk")
+async def upload_video_chunk(
+    job_id: str,
+    request: Request,
+    offset: int = Query(ge=0),
+    db: Session = Depends(get_db),
+    owner: str | None = Depends(current_user),
+    settings: Settings = Depends(get_settings),
+):
+    chunk = bytearray()
+    async for data in request.stream():
+        if len(chunk) + len(data) > CHUNK_BYTES:
+            raise AppError("CHUNK_TOO_LARGE", "Mỗi phần tải lên phải từ 8 MiB trở xuống.", 413)
+        chunk.extend(data)
+    if not chunk:
+        raise AppError("EMPTY_CHUNK", "Phần tải lên không có dữ liệu.", 422)
+    job = owned_job(db, job_id, owner, lock=True)
+    end = offset + len(chunk)
+    if job.status != "UPLOADING" or job.temp_file_key is None:
+        raise AppError("UPLOAD_CLOSED", "Phiên này đã ngừng nhận dữ liệu.", 409)
+    if end <= job.uploaded_bytes:
+        return job_data(job)  # A successful chunk whose HTTP response was lost.
+    if offset != job.uploaded_bytes or end > job.total_bytes:
+        raise AppError("INVALID_UPLOAD_OFFSET", "Vị trí phần tải lên không hợp lệ.", 409)
+    path = video_path(settings, job.temp_file_key)
+    if shutil.disk_usage(path.parent).free < len(chunk) + CHUNK_BYTES:
+        raise AppError("VIDEO_STORAGE_FULL", "Không đủ dung lượng cho video tạm.", 507)
+    with path.open("r+b" if path.exists() else "wb") as handle:
+        handle.seek(offset)
+        handle.write(chunk)
+        handle.truncate(end)
+    job.uploaded_bytes = end
+    job.cleanup_after = datetime.now(UTC) + RETENTION
+    db.commit()
+    return job_data(job)
+
+
+@router.post("/video-jobs/{job_id}/queue")
+def queue_video(
+    job_id: str,
+    db: Session = Depends(get_db),
+    owner: str | None = Depends(current_user),
+    settings: Settings = Depends(get_settings),
+):
+    job = owned_job(db, job_id, owner, lock=True)
+    if job.status == "UPLOADING":
+        path = video_path(settings, job.temp_file_key)
+        if (
+            not job.total_bytes
+            or job.uploaded_bytes != job.total_bytes
+            or (not path.exists() or path.stat().st_size != job.total_bytes)
+        ):
+            raise AppError("UPLOAD_INCOMPLETE", "Video chưa tải lên đầy đủ.", 409)
+        job.status = "QUEUED"
+        job.cleanup_after = datetime.now(UTC) + RETENTION
+        db.commit()
+    return job_data(job)
+
+
+@router.get("/video-jobs/{job_id}")
+def get_video_job(
+    job_id: str,
+    db: Session = Depends(get_db),
+    owner: str | None = Depends(current_user),
+):
+    return job_data(owned_job(db, job_id, owner))
+
+
+@router.get("/sessions/{session_id}/analysis-windows")
+def get_windows(
+    session_id: str,
+    db: Session = Depends(get_db),
+    owner: str | None = Depends(current_user),
+):
+    session = owned_session(db, session_id, owner)
+    job = db.scalar(select(VideoJobModel).where(VideoJobModel.session_id == session.id))
+    windows = db.scalars(
+        select(AnalysisWindowModel)
+        .where(
+            AnalysisWindowModel.session_id == session.id,
+        )
+        .order_by(AnalysisWindowModel.window_index)
+    ).all()
+    # At most 120 windows for a video. Cache shared actions and their images within this response.
+    actions = {}
+    items = []
+    for window in windows:
+        ids = []
+        if window.status == "HAS_ACTIONS":
+            for action in db.scalars(window_actions(session.id, window.start_ms, window.end_ms)):
+                ids.append(action.id)
+                if action.id not in actions:
+                    images = db.scalars(
+                        select(EvidenceImageModel)
+                        .where(
+                            EvidenceImageModel.action_event_id == action.id,
+                        )
+                        .order_by(EvidenceImageModel.slot)
+                    )
+                    actions[action.id] = {
+                        "id": action.id,
+                        "caption": action.caption,
+                        "start_ms": action.start_ms,
+                        "end_ms": action.end_ms,
+                        "track_id": action.track_id,
+                        "images": [
+                            {"id": image.id, "timestamp_ms": image.frame_timestamp_ms}
+                            for image in images
+                        ],
+                    }
+        items.append(
+            {
+                "id": window.id,
+                "start_ms": window.start_ms,
+                "end_ms": window.end_ms,
+                "status": window.status,
+                "action_ids": ids,
+            }
+        )
+    return {"job": job_data(job) if job else None, "items": items, "actions": actions}
+
+
+@router.get("/sessions/{session_id}/evidence/{image_id}")
+async def get_image(
+    session_id: str,
+    image_id: str,
+    db: Session = Depends(get_db),
+    owner: str | None = Depends(current_user),
+    settings: Settings = Depends(get_settings),
+):
+    owned_session(db, session_id, owner)
+    image = db.scalar(
+        select(EvidenceImageModel)
+        .join(ActionEventModel)
+        .where(
+            EvidenceImageModel.id == image_id,
+            ActionEventModel.session_id == session_id,
+        )
+    )
+    if not image:
+        raise AppError("EVIDENCE_NOT_FOUND", "Không tìm thấy ảnh minh chứng.", 404)
+    try:
+        content = await asyncio.to_thread(read_evidence, settings, image.object_key)
+    except FileNotFoundError as exc:
+        raise AppError("EVIDENCE_NOT_FOUND", "Không tìm thấy ảnh minh chứng.", 404) from exc
+    return Response(
+        content, media_type="image/webp", headers={"Cache-Control": "private, no-store"}
+    )
+
+
+@router.post("/video-jobs/{job_id}/retry", status_code=201)
+def retry_video(
+    job_id: str,
+    db: Session = Depends(get_db),
+    owner: str | None = Depends(current_user),
+    settings: Settings = Depends(get_settings),
+):
+    previous = owned_job(db, job_id, owner, lock=True)
+    key = previous.temp_file_key
+    if (
+        previous.status != "FAILED"
+        or not key
+        or not previous.total_bytes
+        or previous.total_bytes != previous.uploaded_bytes
+        or not video_path(settings, key).is_file()
+    ):
+        raise AppError("RETRY_UNAVAILABLE", "Video tạm không còn để thử lại.", 409)
+    previous_session = db.get(SessionModel, previous.session_id)
+    now = datetime.now(UTC)
+    session = SessionModel(
+        id=str(uuid4()),
+        owner_id=previous_session.owner_id,
+        source=SessionSource.VIDEO,
+        mode=SessionMode.LIVE,
+        status=SessionStatus.CREATED,
+        model_id=previous_session.model_id,
+        model_version=previous_session.model_version,
+        created_at=now,
+    )
+    job = VideoJobModel(
+        id=str(uuid4()),
+        session_id=session.id,
+        total_bytes=previous.total_bytes,
+        uploaded_bytes=previous.uploaded_bytes,
+        status="QUEUED",
+        temp_file_key=key,
+        cleanup_after=now + RETENTION,
+    )
+    # Transfer the file reference to the new attempt in the same transaction.
+    previous.temp_file_key = None
+    db.add(session)
+    db.flush()
+    db.add(job)
+    db.commit()
+    return job_data(job)

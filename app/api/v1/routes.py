@@ -10,6 +10,7 @@ from app.database.session import get_db
 from app.models.caption import CaptionEventModel, CaptionModel
 from app.models.prediction import PredictionModel
 from app.models.session import SessionModel
+from app.models.video_analysis import VideoJobModel
 from app.repositories.predictions import PredictionRepository
 from app.repositories.sessions import SessionRepository
 from app.schemas.contracts import (
@@ -55,6 +56,11 @@ def owned_session(db: Session, session_id: str, user_id: str | None) -> SessionM
     if session is None or (user_id is not None and session.owner_id != user_id):
         raise AppError("SESSION_NOT_FOUND", "Session was not found.", 404)
     return session
+
+
+def require_interactive_session(db: Session, session: SessionModel) -> None:
+    if db.scalar(select(VideoJobModel.id).where(VideoJobModel.session_id == session.id)):
+        raise AppError("VIDEO_JOB_MANAGED", "Backend processes this video.", 409)
 
 
 def session_to_response(session: SessionModel) -> SessionResponse:
@@ -186,6 +192,7 @@ async def infer_frame(
 ) -> PredictionResponse:
     session_repo = SessionRepository(db)
     session = owned_session(db, session_id, user_id)
+    require_interactive_session(db, session)
     if session.status != SessionStatus.ACTIVE:
         raise AppError("SESSION_NOT_ACTIVE", "Session is not active.", 409)
     if session.mode != SessionMode.LIVE:
@@ -216,6 +223,7 @@ async def pause_session(
 ) -> SessionResponse:
     repo = SessionRepository(db)
     session = owned_session(db, session_id, user_id)
+    require_interactive_session(db, session)
     if session.status != SessionStatus.ACTIVE:
         raise AppError("INVALID_STATE_TRANSITION", "Only ACTIVE sessions can be paused.", 409)
     if session.mode != SessionMode.DEMO:
@@ -232,6 +240,7 @@ async def resume_session(
 ) -> SessionResponse:
     repo = SessionRepository(db)
     session = owned_session(db, session_id, user_id)
+    require_interactive_session(db, session)
     if session.status != SessionStatus.PAUSED:
         raise AppError("INVALID_STATE_TRANSITION", "Only PAUSED sessions can be resumed.", 409)
     if session.mode != SessionMode.DEMO:
@@ -248,6 +257,7 @@ async def delete_session(
 ) -> CompletionResponse:
     repo = SessionRepository(db)
     session = owned_session(db, session_id, user_id)
+    require_interactive_session(db, session)
     if session.mode == SessionMode.DEMO:
         if session.status != SessionStatus.COMPLETED:
             repo.update_status(session, SessionStatus.COMPLETED)

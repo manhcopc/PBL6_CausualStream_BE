@@ -2,10 +2,13 @@
 
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.models.session import SessionModel
 from app.schemas.streaming import AnalysisEventMessage
 from app.services.ai_client import AIServiceClient
+from app.services.analysis_windows import close_windows
+from app.services.live_evidence import save_live_image
 from app.services.streaming import persist_analysis_event
 
 
@@ -16,6 +19,9 @@ async def finalize_live_session(db: Session, session: SessionModel, ai: AIServic
         if event.stream_id != session.id or event.model_id != session.model_version:
             raise AppError("AI_EVENT_MISMATCH", "AI completion event does not match the session.", 502)
         persist_analysis_event(db, session, event)
+        await save_live_image(db, get_settings(), session.id, event.event_id)
+    if session.last_frame_index is not None:
+        close_windows(db, session.id, session.analysis_progress_ms + 1, final=True)
     session.finalization_pending = False
     db.add(session)
     db.commit()

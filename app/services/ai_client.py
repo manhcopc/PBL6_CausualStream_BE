@@ -61,12 +61,13 @@ class AIServiceClient:
         return response.json()
 
     async def create_session(
-        self, session_id: str, mode: SessionMode, scenario_id: str | None, model_id: str | None = None
+        self, session_id: str, mode: SessionMode, scenario_id: str | None,
+        model_id: str | None = None, *, exclusive: bool = False
     ) -> dict[str, Any]:
         return await self._request(
             "POST",
             "/internal/v1/sessions",
-            json={"session_id": session_id, "mode": mode.value, "scenario_id": scenario_id, "model_id": model_id},
+            json={"session_id": session_id, "mode": mode.value, "scenario_id": scenario_id, "model_id": model_id, **({"exclusive": True} if exclusive else {})},
             timeout=self.settings.ai_model_load_timeout_seconds,
         )
 
