@@ -3,10 +3,28 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.video_analysis import ActionEventModel, AnalysisWindowModel
+from app.models.video_analysis import ActionEventModel, AnalysisWindowModel, ProvisionalCaptionModel
 from app.schemas.streaming import AnalysisEventMessage, CaptionMessage
 
 WINDOW_MS = 15_000
+
+
+def store_provisional_caption(db: Session, session_id: str, event: AnalysisEventMessage) -> None:
+    if event.model_id != "causal_edge_live" or event.event_type != "person_caption" or not event.caption:
+        return
+    if db.scalar(select(ProvisionalCaptionModel.id).where(
+        ProvisionalCaptionModel.session_id == session_id,
+        ProvisionalCaptionModel.event_key == event.event_id,
+    )):
+        return
+    track_id = event.payload.get("track_id")
+    db.add(ProvisionalCaptionModel(
+        id=str(uuid5(NAMESPACE_URL, f"provisional:{session_id}:{event.event_id}")),
+        session_id=session_id, event_key=event.event_id,
+        at_ms=event.timestamp_ms, caption=event.caption.strip(),
+        track_id=track_id[:64] if isinstance(track_id, str) else None,
+    ))
+    db.flush()
 
 
 def store_action(
@@ -26,9 +44,14 @@ def store_action(
         return
     if isinstance(event, CaptionMessage):
         track_id, generation = event.subject_track_id, event.subject_generation
+        action_label, action_conf = None, None
     else:
         track_id = event.payload.get("track_id")
         generation = event.payload.get("generation")
+        label = event.payload.get("action")
+        confidence = event.payload.get("action_conf")
+        action_label = label if isinstance(label, str) else None
+        action_conf = float(confidence) if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) and 0 <= confidence <= 1 else None
     db.add(
         ActionEventModel(
             id=str(uuid5(NAMESPACE_URL, f"action:{session_id}:{event.event_id}")),
@@ -39,6 +62,8 @@ def store_action(
             end_ms=event.end_ms,
             track_id=track_id[:64] if isinstance(track_id, str) else None,
             track_generation=generation if isinstance(generation, int) else None,
+            action_label=action_label,
+            action_conf=action_conf,
         )
     )
     db.flush()

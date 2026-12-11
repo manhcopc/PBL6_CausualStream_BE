@@ -18,12 +18,14 @@ from app.models.video_analysis import (
     ActionEventModel,
     AnalysisWindowModel,
     EvidenceImageModel,
+    ProvisionalCaptionModel,
     VideoJobModel,
 )
 from app.schemas.contracts import SessionMode, SessionSource, SessionStatus
 from app.services.ai_client import AIServiceClient
 from app.services.analysis_windows import window_actions
 from app.services.auth import current_user
+from app.services.edge_actions import EDGE_ACTIONS
 from app.services.video_media import CHUNK_BYTES, MAX_BYTES, read_evidence, video_path
 from app.services.video_worker import RETENTION
 
@@ -33,6 +35,12 @@ router = APIRouter(prefix="/api/v1")
 class VideoRequest(BaseModel):
     model_id: str
     total_bytes: int = Field(gt=0, le=MAX_BYTES)
+    target_actions: list[str] | None = Field(default=None, max_length=len(EDGE_ACTIONS))
+
+
+@router.get("/video-actions")
+def list_video_actions():
+    return {"items": [{"id": action_id, "name": name} for action_id, name in EDGE_ACTIONS.items()]}
 
 
 def job_data(job: VideoJobModel) -> dict:
@@ -43,6 +51,7 @@ def job_data(job: VideoJobModel) -> dict:
         "total_bytes": job.total_bytes,
         "uploaded_bytes": job.uploaded_bytes,
         "duration_ms": job.duration_ms,
+        "target_actions": job.target_actions,
         "progress_ms": job.progress_ms,
         "error": job.error_message,
         "can_retry": bool(
@@ -81,6 +90,12 @@ async def create_video_job(
         )
     if payload.model_id not in SELECTABLE_MODEL_IDS:
         raise AppError("UNKNOWN_MODEL", "Mô hình không có trong danh sách.", 422)
+    if payload.target_actions is not None and (
+        payload.model_id != "causal_edge_live"
+        or len(set(payload.target_actions)) != len(payload.target_actions)
+        or any(action not in EDGE_ACTIONS for action in payload.target_actions)
+    ):
+        raise AppError("INVALID_TARGET_ACTIONS", "Danh sách hành động Edge không hợp lệ.", 422)
     catalog = await ai.get_models()
     if not any(
         item.model_id == payload.model_id and item.available and item.streaming_ready
@@ -107,6 +122,7 @@ async def create_video_job(
         id=job_id,
         session_id=session.id,
         total_bytes=payload.total_bytes,
+        target_actions=payload.target_actions or None,
         temp_file_key=job_id,
         cleanup_after=now + RETENTION,
     )
@@ -193,6 +209,14 @@ def get_windows(
 ):
     session = owned_session(db, session_id, owner)
     job = db.scalar(select(VideoJobModel).where(VideoJobModel.session_id == session.id))
+    provisional = [] if not job or job.status == "COMPLETED" else [
+        {"id": event.id, "at_ms": event.at_ms, "caption": event.caption, "track_id": event.track_id}
+        for event in db.scalars(
+            select(ProvisionalCaptionModel)
+            .where(ProvisionalCaptionModel.session_id == session.id)
+            .order_by(ProvisionalCaptionModel.at_ms, ProvisionalCaptionModel.id)
+        )
+    ]
     windows = db.scalars(
         select(AnalysisWindowModel)
         .where(
@@ -222,6 +246,8 @@ def get_windows(
                         "start_ms": action.start_ms,
                         "end_ms": action.end_ms,
                         "track_id": action.track_id,
+                        "action_label": action.action_label,
+                        "action_conf": action.action_conf,
                         "images": [
                             {"id": image.id, "timestamp_ms": image.frame_timestamp_ms}
                             for image in images
@@ -236,7 +262,8 @@ def get_windows(
                 "action_ids": ids,
             }
         )
-    return {"job": job_data(job) if job else None, "items": items, "actions": actions}
+    return {"job": job_data(job) if job else None, "items": items, "actions": actions,
+            "provisional": provisional}
 
 
 @router.get("/sessions/{session_id}/evidence/{image_id}")
@@ -301,6 +328,7 @@ def retry_video(
         session_id=session.id,
         total_bytes=previous.total_bytes,
         uploaded_bytes=previous.uploaded_bytes,
+        target_actions=previous.target_actions,
         status="QUEUED",
         temp_file_key=key,
         cleanup_after=now + RETENTION,

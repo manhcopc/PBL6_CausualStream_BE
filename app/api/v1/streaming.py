@@ -192,7 +192,8 @@ async def stream_frames(
                         return
                     record_processed_frame(db, session, frame.frame_index)
                 if isinstance(frame, FrameMessage):
-                    remember_frame(session.id, frame.timestamp_ms, frame.image_b64, people)
+                    await remember_frame(session.id, frame.timestamp_ms, frame.image_b64, people,
+                                         edge_settings=settings if session.model_id == "causal_edge_live" else None)
                 if isinstance(response, SegmentBatchMessage):
                     analysis_events.extend(segment.event_id for segment in response.segments if segment.caption)
                 elif isinstance(response, CaptionMessage):

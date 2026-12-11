@@ -6,6 +6,7 @@ from app.models.video_analysis import (
     ActionEventModel,
     AnalysisWindowModel,
     EvidenceImageModel,
+    ProvisionalCaptionModel,
     VideoJobModel,
 )
 
@@ -18,6 +19,7 @@ __all__ = [
     "CaptionModel",
     "EvidenceImageModel",
     "PredictionModel",
+    "ProvisionalCaptionModel",
     "SessionModel",
     "UserModel",
     "VideoJobModel",

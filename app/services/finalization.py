@@ -8,7 +8,7 @@ from app.models.session import SessionModel
 from app.schemas.streaming import AnalysisEventMessage
 from app.services.ai_client import AIServiceClient
 from app.services.analysis_windows import close_windows
-from app.services.live_evidence import save_live_image
+from app.services.live_evidence import clear_live_frames, save_live_image
 from app.services.streaming import persist_analysis_event
 
 
@@ -25,3 +25,5 @@ async def finalize_live_session(db: Session, session: SessionModel, ai: AIServic
     session.finalization_pending = False
     db.add(session)
     db.commit()
+    if session.model_id == "causal_edge_live":
+        clear_live_frames(get_settings(), session.id)

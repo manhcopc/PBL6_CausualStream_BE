@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from app.core.config import Settings
 from app.core.errors import AppError
@@ -16,6 +16,7 @@ from app.models.session import SessionModel
 from app.models.video_analysis import (
     ActionEventModel,
     EvidenceImageModel,
+    ProvisionalCaptionModel,
     VideoJobModel,
 )
 from app.schemas.contracts import SessionMode, SessionStatus
@@ -31,7 +32,8 @@ from app.schemas.streaming import (
 )
 from app.services.ai_client import AIServiceClient
 from app.services.ai_stream import AIStreamClient
-from app.services.analysis_windows import close_windows, store_action
+from app.services.analysis_windows import close_windows, store_action, store_provisional_caption
+from app.services.edge_actions import edge_image_allowed
 from app.services.video_media import (
     MAX_DURATION_MS,
     Box,
@@ -63,6 +65,9 @@ def set_state(job_id: str, status: str, error: str | None = None) -> None:
             job.cleanup_after = now
             session.status = SessionStatus.COMPLETED
             session.ended_at = now
+            db.execute(delete(ProvisionalCaptionModel).where(
+                ProvisionalCaptionModel.session_id == session.id
+            ))
 
 
 def cleanup_uploads(settings: Settings) -> None:
@@ -156,6 +161,8 @@ def save_results(job_id: str, session_id: str, frame_index: int, at: int, events
         for event in events:
             if event.stream_id != session.id or event.model_id != session.model_version:
                 raise ValueError("AI event does not match this session and model.")
+            if isinstance(event, AnalysisEventMessage):
+                store_provisional_caption(db, session_id, event)
             store_action(db, session_id, event)
         close_windows(db, session_id, at, final=final)
         db.get(VideoJobModel, job_id).progress_ms = at
@@ -167,9 +174,14 @@ async def write_evidence(
 ):
     targets = defaultdict(list)
     with SessionLocal() as db:
+        session = db.get(SessionModel, session_id)
+        job = db.scalar(select(VideoJobModel).where(VideoJobModel.session_id == session_id))
+        is_edge = session.model_id == "causal_edge_live"
         for action in db.scalars(
             select(ActionEventModel).where(ActionEventModel.session_id == session_id)
         ):
+            if is_edge and not edge_image_allowed(action.action_label, job.target_actions if job else None):
+                continue
             middle_ms = (action.start_ms + action.end_ms) // 2
             box = None
             index = min(last_index, (middle_ms + interval // 2) // interval)
@@ -184,6 +196,8 @@ async def write_evidence(
                 if candidates:
                     timestamp, box = min(candidates, key=lambda sample: abs(sample[0] - middle_ms))
                     index = timestamp // interval
+            if is_edge and box is None:
+                continue
             targets[index].append((action.id, box))
     if not targets:
         return

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String
+from sqlalchemy import JSON, Boolean, DateTime, Enum, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.session import Base
@@ -26,6 +26,7 @@ class SessionModel(Base):
     scenario_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     model_version: Mapped[str] = mapped_column(String(128), nullable=False)
     model_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    target_actions: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     frame_interval_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=500)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, index=True

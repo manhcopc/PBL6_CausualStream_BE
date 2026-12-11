@@ -23,6 +23,7 @@ class SessionRepository:
             scenario_id=payload.scenario_id,
             model_version=model_version,
             model_id=payload.model_id,
+            target_actions=payload.target_actions or None,
             created_at=now,
             started_at=now,
             last_frame_index=None,

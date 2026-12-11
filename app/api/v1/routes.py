@@ -37,6 +37,7 @@ from app.services.ai_client import AIServiceClient
 from app.services.auth import current_user
 from app.services.demo import DEMO_MODEL_VERSION, DEMO_SCENARIOS, event_response
 from app.services.demo import advance_demo as advance_local_demo
+from app.services.edge_actions import EDGE_ACTIONS
 from app.services.finalization import finalize_live_session
 from app.services.model_benchmarks import MODEL_LATENCY_BENCHMARKS
 from app.services.validation import validate_session_request, validate_upload
@@ -71,6 +72,7 @@ def session_to_response(session: SessionModel) -> SessionResponse:
         status=session.status,
         model_version=session.model_version,
         model_id=session.model_id,
+        target_actions=session.target_actions,
         frame_interval_ms=session.frame_interval_ms,
         is_demo=session.mode == SessionMode.DEMO,
         created_at=session.created_at,
@@ -108,6 +110,12 @@ async def create_session(
     ai: AIServiceClient = Depends(get_ai_client),
     user_id: str | None = Depends(current_user),
 ) -> SessionResponse:
+    if payload.target_actions is not None and (
+        payload.model_id != "causal_edge_live"
+        or len(set(payload.target_actions)) != len(payload.target_actions)
+        or any(action not in EDGE_ACTIONS for action in payload.target_actions)
+    ):
+        raise AppError("INVALID_TARGET_ACTIONS", "Danh sách hành động Edge không hợp lệ.", 422)
     if payload.mode == SessionMode.DEMO:
         validate_session_request(payload, False)
         if payload.scenario_id not in DEMO_SCENARIOS:

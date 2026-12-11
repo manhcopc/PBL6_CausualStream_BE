@@ -3,9 +3,11 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -44,12 +46,29 @@ class VideoJobModel(Base):
     total_bytes: Mapped[int | None] = mapped_column(BigInteger)
     uploaded_bytes: Mapped[int] = mapped_column(BigInteger, server_default="0")
     duration_ms: Mapped[int | None] = mapped_column(Integer)
+    target_actions: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     temp_file_key: Mapped[str | None] = mapped_column(Text)
     progress_ms: Mapped[int] = mapped_column(Integer, server_default="0")
     cleanup_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     file_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_message: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ProvisionalCaptionModel(Base):
+    __tablename__ = "provisional_captions"
+    __table_args__ = (
+        UniqueConstraint("session_id", "event_key", name="uq_provisional_captions_session_event"),
+        CheckConstraint("at_ms >= 0", name="ck_provisional_captions_at"),
+        Index("ix_provisional_captions_session_time", "session_id", "at_ms"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(36), ForeignKey("sessions.id", ondelete="CASCADE"))
+    event_key: Mapped[str] = mapped_column(String(128))
+    at_ms: Mapped[int] = mapped_column(Integer)
+    caption: Mapped[str] = mapped_column(Text)
+    track_id: Mapped[str | None] = mapped_column(String(64))
 
 
 class AnalysisWindowModel(Base):
@@ -93,6 +112,8 @@ class ActionEventModel(Base):
     end_ms: Mapped[int] = mapped_column(Integer)
     track_id: Mapped[str | None] = mapped_column(String(64))
     track_generation: Mapped[int | None] = mapped_column(Integer)
+    action_label: Mapped[str | None] = mapped_column(String(128))
+    action_conf: Mapped[float | None] = mapped_column(Float)
 
 
 class EvidenceImageModel(Base):

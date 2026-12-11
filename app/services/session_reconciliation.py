@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.errors import AppError
 from app.database.session import SessionLocal
 from app.models.session import SessionModel
@@ -15,6 +15,7 @@ from app.repositories.sessions import SessionRepository
 from app.schemas.contracts import SessionMode, SessionStatus
 from app.services.ai_client import AIServiceClient
 from app.services.finalization import finalize_live_session
+from app.services.live_evidence import clear_live_frames
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,8 @@ async def reconcile_sessions(settings: Settings, ai: AIServiceClient) -> int:
         repo = SessionRepository(db)
         for session in missing:
             repo.update_status(session, SessionStatus.FAILED)
+            if session.model_id == "causal_edge_live":
+                clear_live_frames(settings, session.id)
             logger.warning("Marked orphaned AI session %s as FAILED", session.id)
         return len(missing)
 
@@ -54,6 +57,8 @@ async def retry_pending_finalizations(ai: AIServiceClient) -> int:
                 if exc.code == "SESSION_NOT_FOUND":
                     session.finalization_pending = False
                     SessionRepository(db).update_status(session, SessionStatus.FAILED)
+                    if session.model_id == "causal_edge_live":
+                        clear_live_frames(get_settings(), session.id)
                     logger.warning("Final AI events lost for session %s", session.id)
                 else:
                     logger.warning("Finalization retry pending for %s: %s", session.id, exc.code)

@@ -2,6 +2,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -14,12 +15,14 @@ from sqlalchemy.orm import sessionmaker
 from alembic import command
 from app.api.v1.routes import get_ai_client
 from app.api.v1.streaming import get_ai_stream_client
+from app.api.v1.video import get_windows
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.database.session import Base, get_db
 from app.main import app
 from app.models.caption import CaptionEventModel
 from app.models.user import UserModel
+from app.models.video_analysis import EvidenceImageModel, ProvisionalCaptionModel, VideoJobModel
 from app.repositories.sessions import SessionRepository
 from app.schemas.contracts import (
     ModelCatalogResponse,
@@ -29,10 +32,17 @@ from app.schemas.contracts import (
     SessionSource,
     SessionStatus,
 )
-from app.schemas.streaming import AnalysisEventMessage, CaptionMessage, parse_stream_response
+from app.schemas.streaming import (
+    AnalysisEventMessage,
+    CaptionMessage,
+    DetectedPerson,
+    parse_stream_response,
+)
+from app.services.analysis_windows import store_action
 from app.services.auth import current_user, verify_access_token
 from app.services.session_reconciliation import reconcile_sessions
 from app.services.streaming import persist_analysis_event, persist_caption_event
+from app.services.video_worker import save_results, set_state, write_evidence
 
 
 def test_cors_origins_load_from_comma_separated_dotenv(tmp_path):
@@ -354,6 +364,172 @@ def test_causal_edge_events_are_saved_with_track_details(test_db):
         assert json.loads(saved[1].event_payload)["track_id"] == "E7"
 
 
+def test_edge_video_shows_provisional_caption_then_confirmed_action(test_db, monkeypatch):
+    import app.services.video_worker as worker
+
+    monkeypatch.setattr(worker, "SessionLocal", test_db)
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="causal_edge_live"), "causal_edge_live",
+        )
+        job = VideoJobModel(id="edge-job", session_id=session.id, status="PROCESSING",
+                            total_bytes=100, uploaded_bytes=100, progress_ms=1000)
+        db.add(job)
+        preliminary = AnalysisEventMessage(
+            stream_id=session.id, frame_index=4, timestamp_ms=1000,
+            event_id="edge-person-1", event_type="person_caption",
+            model_id="causal_edge_live", start_ms=0, end_ms=1000,
+            caption="A person stands by the counter.", payload={"track_id": "E7"},
+        )
+        db.commit()
+        session_id = session.id
+
+    save_results("edge-job", session_id, 4, 1000, [preliminary])
+    save_results("edge-job", session_id, 4, 1000, [preliminary])
+    with test_db() as db:
+        response = get_windows(session_id, db, None)
+        assert len(response["provisional"]) == 1
+        assert response["provisional"][0]["at_ms"] == 1000
+        assert response["actions"] == {}
+        assert db.query(ProvisionalCaptionModel).filter_by(session_id=session_id).count() == 1
+        final_action = AnalysisEventMessage(
+            stream_id=session_id, frame_index=20, timestamp_ms=5000,
+            event_id="edge-action-1", event_type="action_event",
+            model_id="causal_edge_live", start_ms=1000, end_ms=4000,
+            caption="Person #7 serves a drink.", payload={"track_id": "E7"},
+        )
+    save_results("edge-job", session_id, 20, 5000, [final_action], final=True)
+    set_state("edge-job", "COMPLETED")
+    with test_db() as db:
+        response = get_windows(session_id, db, None)
+        assert response["provisional"] == []
+        assert len(response["actions"]) == 1
+        assert db.query(ProvisionalCaptionModel).filter_by(session_id=session_id).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_edge_evidence_requires_selected_action_and_matching_box(test_db, monkeypatch):
+    import app.services.video_worker as worker
+
+    monkeypatch.setattr(worker, "SessionLocal", test_db)
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="causal_edge_live"), "causal_edge_live",
+        )
+        db.add(VideoJobModel(id="policy-job", session_id=session.id, status="PROCESSING",
+                             total_bytes=100, uploaded_bytes=100,
+                             target_actions=["person_picks_up_object"]))
+        store_action(db, session.id, AnalysisEventMessage(
+            stream_id=session.id, frame_index=1, timestamp_ms=1000,
+            event_id="standing-action", event_type="action_event",
+            model_id="causal_edge_live", start_ms=0, end_ms=0,
+            caption="Person #7 stands up.",
+            payload={"track_id": "E7", "action": "person_stands_up", "action_conf": 0.92},
+        ))
+        db.commit()
+        session_id = session.id
+
+    @asynccontextmanager
+    async def fake_samples(*_args, **_kwargs):
+        yield None
+
+    async def fake_frames(_reader):
+        yield b"jpeg"
+
+    written = []
+
+    async def fake_write(_settings, _key, _frame, box):
+        written.append(box)
+        return 4
+
+    monkeypatch.setattr(worker, "sampled_frames", fake_samples)
+    monkeypatch.setattr(worker, "jpeg_frames", fake_frames)
+    monkeypatch.setattr(worker, "write_webp", fake_write)
+    settings = Settings(_env_file=None)
+    await write_evidence(settings, Path("unused"), session_id, 1000, 0, {})
+    assert written == []
+
+    with test_db() as db:
+        db.get(VideoJobModel, "policy-job").target_actions = ["person_stands_up"]
+        db.commit()
+    await write_evidence(settings, Path("unused"), session_id, 1000, 0, {})
+    assert written == []
+
+    box = (0.1, 0.2, 0.8, 0.9)
+    await write_evidence(settings, Path("unused"), session_id, 1000, 0,
+                         {("E7", 0): [(0, box)], ("E7", None): [(0, box)]})
+    assert written == [box]
+    with test_db() as db:
+        assert db.query(EvidenceImageModel).count() == 1
+
+
+@pytest.mark.asyncio
+async def test_live_edge_evidence_uses_session_actions_and_person_box(test_db, monkeypatch, tmp_path):
+    import app.services.live_evidence as live
+
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.CAMERA, mode=SessionMode.LIVE,
+                                 model_id="causal_edge_live",
+                                 target_actions=["person_picks_up_object"]),
+            "causal_edge_live",
+        )
+        store_action(db, session.id, AnalysisEventMessage(
+            stream_id=session.id, frame_index=1, timestamp_ms=1000,
+            event_id="live-standing", event_type="action_event",
+            model_id="causal_edge_live", start_ms=0, end_ms=1000,
+            caption="Person #7 stands up.",
+            payload={"track_id": "E7", "action": "person_stands_up"},
+        ))
+        db.commit()
+        session_id = session.id
+
+    written = []
+
+    async def fake_write(_settings, _key, _frame, box):
+        written.append(box)
+        return 4
+
+    monkeypatch.setattr(live, "write_webp", fake_write)
+    live._candidates.clear()
+    settings = Settings(VIDEO_STORAGE_DIR=str(tmp_path), _env_file=None)
+    try:
+        person = DetectedPerson(track_id="E7", generation=0,
+                                bbox=(0.1, 0.2, 0.8, 0.9), bbox_timestamp_ms=500)
+        await live.remember_frame(session_id, 500, "aGVsbG8=", [person], edge_settings=settings)
+        with test_db() as db:
+            await live.save_live_image(db, settings, session_id, "live-standing")
+            assert db.query(EvidenceImageModel).count() == 0
+            session = SessionRepository(db).get(session_id)
+            session.target_actions = ["person_stands_up"]
+            db.commit()
+            live._candidates.clear()
+            await live.save_live_image(db, settings, session_id, "live-standing")
+            assert db.query(EvidenceImageModel).count() == 1
+        assert written == [person.bbox]
+        live.clear_live_frames(settings, session_id)
+        assert not (tmp_path / "live-frames" / session_id).exists()
+    finally:
+        live._candidates.clear()
+
+
+@pytest.mark.asyncio
+async def test_live_edge_rejects_invalid_target_actions(test_db):
+    async with await async_client() as ac:
+        bad_label = await ac.post("/api/v1/sessions", json={
+            "source": "CAMERA", "mode": "LIVE", "model_id": "causal_edge_live",
+            "target_actions": ["unknown"],
+        })
+        wrong_model = await ac.post("/api/v1/sessions", json={
+            "source": "CAMERA", "mode": "LIVE", "model_id": "scratch110k",
+            "target_actions": ["person_stands_up"],
+        })
+    assert bad_label.status_code == 422
+    assert wrong_model.status_code == 422
+
+
 @pytest.mark.asyncio
 async def test_completion_persists_final_chapter_from_ai(test_db):
     with test_db() as db:
@@ -516,12 +692,13 @@ class FakePersonStreamClient:
 
 
 @pytest.fixture()
-def test_db(tmp_path):
+def test_db(tmp_path, monkeypatch):
     engine = create_engine(
         f"sqlite:///{tmp_path / 'test.db'}", connect_args={"check_same_thread": False}
     )
     testing_session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     Base.metadata.create_all(bind=engine)
+    monkeypatch.setattr("app.services.video_worker.SessionLocal", testing_session)
 
     def override_db():
         with testing_session() as db:

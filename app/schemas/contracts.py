@@ -35,6 +35,7 @@ class SessionCreateRequest(BaseModel):
     mode: SessionMode
     scenario_id: str | None = None
     model_id: str | None = None
+    target_actions: list[str] | None = Field(default=None, max_length=22)
 
 
 class SessionResponse(BaseModel):
@@ -44,6 +45,7 @@ class SessionResponse(BaseModel):
     status: SessionStatus
     model_version: str
     model_id: str | None = None
+    target_actions: list[str] | None = None
     frame_interval_ms: int = 500
     is_demo: bool
     created_at: datetime
