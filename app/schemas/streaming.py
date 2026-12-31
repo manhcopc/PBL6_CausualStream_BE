@@ -33,12 +33,30 @@ class DetectedPerson(BaseModel):
     carry: list[str] = Field(default_factory=list)
     caption: str | None = None
     clarity: str | None = None
+    first_seen_ms: int | None = Field(default=None, ge=0)
+    reacquired: bool = False
 
     @model_validator(mode="after")
     def validate_bbox(self) -> "DetectedPerson":
         x1, y1, x2, y2 = self.bbox
         if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
             raise ValueError("bbox must be normalized xyxy coordinates")
+        return self
+
+
+RosterStatus = Literal["visible", "occluded", "left"]
+
+
+class RosterEntry(BaseModel):
+    track_id: str
+    status: RosterStatus
+    first_seen_ms: int = Field(ge=0)
+    last_seen_ms: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def validate_interval(self) -> "RosterEntry":
+        if self.first_seen_ms > self.last_seen_ms:
+            raise ValueError("roster first_seen_ms must be <= last_seen_ms")
         return self
 
 
@@ -50,6 +68,7 @@ class ObservationMessage(BaseModel):
     persons: list[DetectedPerson]
     number_of_persons_detected: int = Field(ge=0)
     caption: "CaptionMessage | None" = None
+    roster: list[RosterEntry] = Field(default_factory=list, max_length=50)
 
     @model_validator(mode="after")
     def validate_count(self) -> "ObservationMessage":

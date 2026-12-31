@@ -7,6 +7,7 @@ from app.models.video_analysis import ActionEventModel, AnalysisWindowModel, Pro
 from app.schemas.streaming import AnalysisEventMessage, CaptionMessage
 
 WINDOW_MS = 15_000
+VALID_REVIEW_STATUSES = frozenset({"REVIEWED", "FAILED"})
 
 
 def store_provisional_caption(db: Session, session_id: str, event: AnalysisEventMessage) -> None:
@@ -50,6 +51,86 @@ def store_scene_summary(db: Session, session_id: str, event: AnalysisEventMessag
     db.add(window)
 
 
+def store_window_review(db: Session, session_id: str, event: AnalysisEventMessage) -> None:
+    """Attach a parallel review-lane result to its 15-second analysis window."""
+    if (
+        event.model_id != "causal_edge_live"
+        or event.event_type != "scene_caption"
+        or event.payload.get("source") != "window_review_v1"
+    ):
+        return
+    status = event.payload.get("status")
+    if not isinstance(status, str) or status not in VALID_REVIEW_STATUSES:
+        raise ValueError(
+            f"Invalid window review status: {status!r}; expected 'REVIEWED' or 'FAILED'."
+        )
+    if event.start_ms % WINDOW_MS != 0 or not (0 < event.end_ms - event.start_ms <= WINDOW_MS):
+        raise ValueError("Window review does not match a 15-second analysis window")
+    # Mid-session review windows end on 15s boundaries so final=False never creates a truncated
+    # mid-session window; only a shorter session-end tail window passes final=True.
+    close_windows(db, session_id, event.end_ms, final=event.end_ms % WINDOW_MS != 0)
+    db.flush()
+    window = db.scalar(
+        select(AnalysisWindowModel).where(
+            AnalysisWindowModel.session_id == session_id,
+            AnalysisWindowModel.window_index == event.start_ms // WINDOW_MS,
+        )
+    )
+    if window is None or window.start_ms != event.start_ms:
+        raise ValueError("Window review does not match an analysis window")
+    if window.review_status == "REVIEWED" and status == "FAILED":
+        return
+    raw_changed = event.payload.get("n_changed")
+    changed = (
+        raw_changed
+        if isinstance(raw_changed, int) and not isinstance(raw_changed, bool) and raw_changed >= 0
+        else None
+    )
+    window.review_status = status
+    window.review_text = (
+        event.caption.strip() or None
+        if status == "REVIEWED" and isinstance(event.caption, str)
+        else None
+    )
+    window.review_changed = changed if status == "REVIEWED" else None
+    db.add(window)
+
+
+def _extract_action_fields(
+    event: CaptionMessage | AnalysisEventMessage,
+) -> tuple[str | None, int | None, str | None, str | None, float | None, list[int] | None]:
+    if isinstance(event, CaptionMessage):
+        return event.subject_track_id, event.subject_generation, None, None, None, None
+    raw_ticks = event.payload.get("recognition_ms")
+    ticks = (
+        sorted({t for t in raw_ticks if type(t) is int and event.start_ms <= t <= event.end_ms})
+        if isinstance(raw_ticks, list)
+        else None
+    )
+    track_id = event.payload.get("track_id")
+    generation = event.payload.get("generation")
+    label = event.payload.get("action")
+    live_action = event.payload.get("live_action")
+    confidence = event.payload.get("action_conf")
+    action_label = label if isinstance(label, str) else None
+    live_action_label = live_action[:128] if isinstance(live_action, str) else None
+    action_conf = (
+        float(confidence)
+        if isinstance(confidence, (int, float))
+        and not isinstance(confidence, bool)
+        and 0 <= confidence <= 1
+        else None
+    )
+    return (
+        track_id[:64] if isinstance(track_id, str) else None,
+        generation if isinstance(generation, int) and not isinstance(generation, bool) else None,
+        action_label,
+        live_action_label,
+        action_conf,
+        ticks,
+    )
+
+
 def store_action(
     db: Session, session_id: str, event: CaptionMessage | AnalysisEventMessage
 ) -> None:
@@ -65,20 +146,9 @@ def store_action(
     )
     if existing:
         return
-    ticks = None
-    if isinstance(event, CaptionMessage):
-        track_id, generation = event.subject_track_id, event.subject_generation
-        action_label, action_conf = None, None
-    else:
-        raw_ticks = event.payload.get("recognition_ms")
-        if isinstance(raw_ticks, list):
-            ticks = sorted({t for t in raw_ticks if type(t) is int and event.start_ms <= t <= event.end_ms})
-        track_id = event.payload.get("track_id")
-        generation = event.payload.get("generation")
-        label = event.payload.get("action")
-        confidence = event.payload.get("action_conf")
-        action_label = label if isinstance(label, str) else None
-        action_conf = float(confidence) if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) and 0 <= confidence <= 1 else None
+    track_id, generation, action_label, live_action_label, action_conf, ticks = (
+        _extract_action_fields(event)
+    )
     db.add(
         ActionEventModel(
             id=str(uuid5(NAMESPACE_URL, f"action:{session_id}:{event.event_id}")),
@@ -87,9 +157,10 @@ def store_action(
             caption=event.caption,
             start_ms=event.start_ms,
             end_ms=event.end_ms,
-            track_id=track_id[:64] if isinstance(track_id, str) else None,
-            track_generation=generation if isinstance(generation, int) else None,
+            track_id=track_id,
+            track_generation=generation,
             action_label=action_label,
+            live_action_label=live_action_label,
             action_conf=action_conf,
             recognition_ms=ticks,
         )

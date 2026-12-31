@@ -1,7 +1,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -9,13 +9,14 @@ import pytest
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from pydantic import TypeAdapter
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 from alembic import command
 from app.api.v1.routes import get_ai_client
 from app.api.v1.streaming import get_ai_stream_client
-from app.api.v1.video import get_windows
+from app.api.v1.video import get_windows, job_data
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.database.session import Base, get_db
@@ -31,6 +32,8 @@ from app.schemas.contracts import (
     SessionMode,
     SessionSource,
     SessionStatus,
+    UtcDatetime,
+    ensure_utc,
 )
 from app.schemas.streaming import (
     AnalysisEventMessage,
@@ -1139,3 +1142,74 @@ async def test_long_action_keeps_only_observed_windows(test_db, monkeypatch, tmp
         action = next(iter(result["actions"].values()))
         assert all(item["action_ids"] == [action["id"]] for item in result["items"])
         assert [image["timestamp_ms"] for image in action["images"]] == [7000, 15000, 47000, 116000]
+
+
+async def test_session_datetimes_from_sqlite_serialize_as_utc(test_db):
+    async with await async_client() as ac:
+        session_id = await create_demo(ac)
+        response = await ac.get(f"/api/v1/sessions/{session_id}")
+        assert response.status_code == 200
+        payload = response.json()
+        for field in ("created_at", "started_at"):
+            parsed = datetime.fromisoformat(payload[field])
+            assert parsed.tzinfo is not None
+            assert parsed.utcoffset() == timedelta(0)
+
+
+def test_utc_datetime_helper_preserves_aware_instant_and_marks_naive_as_utc():
+    tz_plus_7 = timezone(timedelta(hours=7))
+    aware_local = datetime(2026, 12, 16, 12, 35, 5, 322991, tzinfo=tz_plus_7)
+    naive_utc = datetime(2026, 12, 16, 5, 35, 5, 322991)
+    expected_utc = datetime(2026, 12, 16, 5, 35, 5, 322991, tzinfo=UTC)
+
+    adapter = TypeAdapter(UtcDatetime)
+    for value in (aware_local, naive_utc):
+        normalized = ensure_utc(value)
+        assert normalized == expected_utc
+        assert normalized.utcoffset() == timedelta(0)
+
+        validated = adapter.validate_python(value)
+        assert validated == expected_utc
+        assert validated.utcoffset() == timedelta(0)
+
+        dumped = datetime.fromisoformat(adapter.dump_python(validated, mode="json"))
+        assert dumped == expected_utc
+        assert dumped.utcoffset() == timedelta(0)
+
+
+@pytest.mark.asyncio
+async def test_video_job_file_deleted_at_is_utc_aware(test_db):
+    deleted_at = datetime(2026, 12, 16, 5, 35, 5, 322991, tzinfo=UTC)
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="full075"),
+            "full075",
+        )
+        db.add(
+            VideoJobModel(
+                id="deleted-file-job",
+                session_id=session.id,
+                status="COMPLETED",
+                total_bytes=100,
+                uploaded_bytes=100,
+                file_deleted_at=deleted_at,
+            )
+        )
+        db.commit()
+
+    with test_db() as db:
+        job = db.get(VideoJobModel, "deleted-file-job")
+        data = job_data(job)
+        assert data["file_deleted_at"] is not None
+        assert data["file_deleted_at"].tzinfo is not None
+        assert data["file_deleted_at"].utcoffset() == timedelta(0)
+        assert data["file_deleted_at"] == deleted_at
+
+    async with await async_client() as ac:
+        response = await ac.get("/api/v1/video-jobs/deleted-file-job")
+        assert response.status_code == 200
+        parsed = datetime.fromisoformat(response.json()["file_deleted_at"])
+        assert parsed.tzinfo is not None
+        assert parsed.utcoffset() == timedelta(0)
+        assert parsed == deleted_at

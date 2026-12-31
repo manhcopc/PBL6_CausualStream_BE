@@ -81,6 +81,10 @@ class AnalysisWindowModel(Base):
             name="ck_analysis_windows_interval",
         ),
         CheckConstraint("status IN ('HAS_ACTIONS', 'NO_MATCH')", name="ck_analysis_windows_status"),
+        CheckConstraint(
+            "review_status IS NULL OR review_status IN ('REVIEWED', 'FAILED')",
+            name="ck_analysis_windows_review_status",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -93,6 +97,9 @@ class AnalysisWindowModel(Base):
     status: Mapped[str] = mapped_column(String(16))
     summary_text: Mapped[str | None] = mapped_column(Text)
     summary_people: Mapped[list[dict] | None] = mapped_column(JSON)
+    review_status: Mapped[str | None] = mapped_column(String(16))
+    review_text: Mapped[str | None] = mapped_column(Text)
+    review_changed: Mapped[int | None] = mapped_column(Integer)
 
 
 class ActionEventModel(Base):
@@ -115,6 +122,7 @@ class ActionEventModel(Base):
     track_id: Mapped[str | None] = mapped_column(String(64))
     track_generation: Mapped[int | None] = mapped_column(Integer)
     action_label: Mapped[str | None] = mapped_column(String(128))
+    live_action_label: Mapped[str | None] = mapped_column(String(128))
     action_conf: Mapped[float | None] = mapped_column(Float)
     recognition_ms: Mapped[list[int] | None] = mapped_column(JSON)
 

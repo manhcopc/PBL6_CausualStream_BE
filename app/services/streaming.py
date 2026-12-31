@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.models.caption import CaptionEventModel, CaptionModel
 from app.models.session import SessionModel
 from app.schemas.streaming import AnalysisEventMessage, CaptionMessage, SegmentBatchMessage
-from app.services.analysis_windows import store_action, store_scene_summary
+from app.services.analysis_windows import store_action, store_scene_summary, store_window_review
 
 
 def persist_analysis_event(db: Session, session: SessionModel, message: AnalysisEventMessage) -> None:
@@ -44,6 +44,7 @@ def persist_analysis_event(db: Session, session: SessionModel, message: Analysis
     )
     db.add(event)
     store_scene_summary(db, session.id, message)
+    store_window_review(db, session.id, message)
     store_action(db, session.id, message)
     session.last_event_index = event.event_index
     db.add(session)

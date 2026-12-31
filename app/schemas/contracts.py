@@ -1,8 +1,17 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+
+
+def ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(ensure_utc)]
 
 
 class SessionSource(StrEnum):
@@ -48,9 +57,9 @@ class SessionResponse(BaseModel):
     target_actions: list[str] | None = None
     frame_interval_ms: int = 500
     is_demo: bool
-    created_at: datetime
-    started_at: datetime | None = None
-    ended_at: datetime | None = None
+    created_at: UtcDatetime
+    started_at: UtcDatetime | None = None
+    ended_at: UtcDatetime | None = None
     last_frame_index: int | None = None
     demo_cursor: int = 0
     finalization_pending: bool = False
@@ -77,7 +86,7 @@ class PredictionResponse(BaseModel):
     model_version: str
     inference_time_ms: float | None = None
     is_demo: bool
-    created_at: datetime | None = None
+    created_at: UtcDatetime | None = None
 
 
 class PredictionListResponse(BaseModel):
@@ -119,7 +128,7 @@ class CaptionEventResponse(BaseModel):
     is_mock: bool = False
     subject_track_id: str | None = None
     subject_generation: int | None = None
-    created_at: datetime | None = None
+    created_at: UtcDatetime | None = None
     event_type: str | None = None
     event_payload: dict[str, Any] | None = None
 
@@ -167,8 +176,8 @@ class CaptionResponse(BaseModel):
     current_text: str | None
     version: int
     status: str
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
 
 class CaptionListResponse(BaseModel):
